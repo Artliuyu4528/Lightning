@@ -546,7 +546,8 @@ export class RuntimeDocument {
     const frameDeclByIndex = new Map<number, MultiblockFrameDecl>()
     for (const fd of multiblock?.frames ?? []) frameDeclByIndex.set(fd.index, fd)
 
-    const rootBlockPalette = Array.isArray(raw.blockPalette)
+    // 多方块的根表供通道装配使用，不可把取证网格升格为普通结构帧。
+    const rootBlockPalette = !multiblock && Array.isArray(raw.blockPalette)
       ? (raw.blockPalette as Record<string, unknown>[])
       : null
     const frames: RuntimeFrame[] = []

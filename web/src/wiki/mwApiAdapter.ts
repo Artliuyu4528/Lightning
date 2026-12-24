@@ -2,7 +2,6 @@
  * 灰机 Wiki `mw.Api` 唯一 TypeScript 入口；其它模块禁止直接引用 mw。
  */
 import {
-  cleanupTitlesForOverwrite,
   indexTitle,
   isMultipartIndex,
   mergeMultipartIndex,
@@ -57,7 +56,7 @@ function promisifyGet(api: MwApi, params: Record<string, unknown>): Promise<MwAp
     api
       .get(params)
       .done(resolve)
-      .fail(err => reject(new WikiApiError(String(err))))
+      .fail(err => reject(new WikiApiError(String(err), typeof err === 'string' ? err : undefined)))
   })
 }
 
@@ -69,7 +68,13 @@ function promisifyPost(
     api
       .postWithToken('csrf', params)
       .done(resolve)
-      .fail(err => reject(new WikiApiError(String(err))))
+      .fail(err => {
+        if (err === 'articleexists') {
+          reject(new WikiApiError('目标页或分片已存在，请换名另存', err))
+          return
+        }
+        reject(new WikiApiError(String(err), typeof err === 'string' ? err : undefined))
+      })
   })
 }
 
@@ -136,26 +141,13 @@ function tryAddStructureSearchHit(
   return hits.length >= limit
 }
 
-function parsePageJson(data: MwApiRequestResult): unknown | null {
-  const pages = data.query?.pages
-  if (!pages) return null
-  const page = pages[Object.keys(pages)[0]]
-  if (!page || page.missing) return null
-  const rev = page.revisions?.[0]
-  const content = rev?.slots?.main?.['*']
-  if (!content) return null
-  try {
-    return JSON.parse(content)
-  } catch {
-    return null
-  }
+function validRevision(id: unknown): id is number {
+  return typeof id === 'number' && Number.isSafeInteger(id) && id > 0
 }
 
-function pageRevisionId(data: MwApiRequestResult): number | null {
-  const pages = data.query?.pages
-  if (!pages) return null
-  const page = pages[Object.keys(pages)[0]]
-  return page?.revisions?.[0]?.revid ?? null
+/** MediaWiki formatversion=1 用空串 `""` 表示 missing，formatversion=2 用 `true`。 */
+function isMissingPage(page: { missing?: boolean | '' } | undefined): boolean {
+  return page != null && 'missing' in page && page.missing !== false
 }
 
 export async function fetchPageJson(api: MwApi, title: string): Promise<{
@@ -166,14 +158,28 @@ export async function fetchPageJson(api: MwApi, title: string): Promise<{
     action: 'query',
     titles: title,
     prop: 'revisions',
-    rvprop: 'content',
+    rvprop: 'ids|content',
     rvslots: 'main',
     format: 'json',
   })
-  return {
-    doc: parsePageJson(data),
-    revisionId: pageRevisionId(data),
+  if (data.error) throw new WikiApiError(data.error.info ?? '页面查询失败', data.error.code)
+  const pages = Object.values(data.query?.pages ?? {})
+  const page = pages[0]
+  if (pages.length !== 1 || !page || 'invalid' in page) throw new WikiApiError('无法确认目标页面')
+  if (isMissingPage(page)) return { doc: null, revisionId: null }
+  const rev = page.revisions?.[0]
+  const content = rev?.slots?.main?.['*']
+  if (!content) throw new WikiApiError('无法读取目标页面正文')
+  let doc: unknown
+  try {
+    doc = JSON.parse(content)
+  } catch {
+    throw new WikiApiError('目标页面 JSON 解析失败')
   }
+  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) {
+    throw new WikiApiError('目标页面 JSON 格式无效')
+  }
+  return { doc, revisionId: validRevision(rev?.revid) ? rev.revid : null }
 }
 
 export async function probeExistingPartCount(api: MwApi, base: string): Promise<number> {
@@ -188,7 +194,7 @@ export async function probeExistingPartCount(api: MwApi, base: string): Promise<
   let max = 0
   for (const id of Object.keys(pages)) {
     const p = pages[id]
-    if (!p?.missing && p.title) {
+    if (!isMissingPage(p) && p?.title) {
       const m = /_(\d+)\.json$/i.exec(p.title)
       if (m) max = Math.max(max, parseInt(m[1], 10))
     }
@@ -223,7 +229,7 @@ export async function loadStructureData(
       action: 'query',
       titles: partTitles.join('|'),
       prop: 'revisions',
-      rvprop: 'content',
+      rvprop: 'ids|content',
       rvslots: 'main',
       format: 'json',
     })
@@ -231,7 +237,7 @@ export async function loadStructureData(
     const parts: Array<{ part: number; payload?: string }> = []
     for (const id of Object.keys(pages)) {
       const p = pages[id]
-      if (p?.missing) continue
+      if (isMissingPage(p)) continue
       const rev = p.revisions?.[0]
       const content = rev?.slots?.main?.['*']
       if (!content) continue
@@ -313,24 +319,23 @@ async function editPage(
     summary,
     format: 'json',
   }
-  if (baserevid != null) params.baserevid = baserevid
+  if (baserevid != null) {
+    params.baserevid = baserevid
+    params.nocreate = 1
+  } else {
+    params.createonly = 1
+  }
   const data = await promisifyPost(api, params)
   if (data.error) {
     const code = data.error.code ?? ''
     throw new WikiApiError(data.error.info ?? code, code)
   }
   if (data.edit?.result === 'Success') {
-    return data.edit.newrevid ?? null
+    if (validRevision(data.edit.newrevid)) return data.edit.newrevid
+    // 未改变正文时 API 可能只给 nochange，此时仍绑定原修订。
+    return 'nochange' in data.edit ? baserevid ?? null : null
   }
   throw new WikiApiError(`编辑失败: ${data.edit?.result ?? 'unknown'}`)
-}
-
-async function deletePage(api: MwApi, title: string, reason: string): Promise<void> {
-  await promisifyPost(api, {
-    action: 'delete',
-    title,
-    reason,
-  })
 }
 
 export interface ApplyUploadOptions {
@@ -339,7 +344,7 @@ export interface ApplyUploadOptions {
   onProgress?: (msg: string) => void
 }
 
-/** 顺序执行 planUpload 结果（与 StructureRenderUpload 一致） */
+/** 新分片只允许创建，最后才发布索引。写入流程不删除任何旧分片。 */
 export async function applyUploadPlan(
   api: MwApi,
   plan: UploadPlan,
@@ -347,34 +352,33 @@ export async function applyUploadPlan(
 ): Promise<{ lastRevisionId: number | null }> {
   const summary = options.summary ?? WIKI_DEFAULT_EDIT_SUMMARY
   const base = plan.base
-  const { doc: existingIndex } = await fetchPageJson(api, indexTitle(base))
-  let knownOldParts = 0
-  if (existingIndex && isMultipartIndex(existingIndex)) {
-    knownOldParts = (existingIndex as Record<string, unknown>).partCount as number
-  } else {
-    knownOldParts = await probeExistingPartCount(api, base)
+  const { doc: existingIndex, revisionId } = await fetchPageJson(api, indexTitle(base))
+  const expected = options.baserevid
+  if (expected != null) {
+    if (!validRevision(expected) || expected !== revisionId) {
+      throw new WikiApiError('页面已变化，请重新加载', 'editconflict')
+    }
+  } else if (existingIndex != null) {
+    throw new WikiApiError('目标已存在，请换名另存或打开原页面后编辑', 'articleexists')
   }
-  const toDelete = cleanupTitlesForOverwrite(existingIndex, plan, knownOldParts)
-  for (const delTitle of toDelete) {
-    options.onProgress?.(`删除 ${delTitle}`)
-    await deletePage(api, delTitle, 'Lightning：移除过时分片')
+  if ((existingIndex as Record<string, unknown> | null)?.documentFormat === 'Envelope/multipart') {
+    if (!partTitlesFromIndex(existingIndex, base)?.length) {
+      throw new WikiApiError('旧分片索引无效，已取消覆盖')
+    }
+    // 新旧索引共用固定分片标题，逐片覆盖会破坏尚在使用的旧页。
+    if (plan.mode === 'multipart') {
+      throw new WikiApiError('原分片仍在使用，请将分片文档另存为新名称')
+    }
   }
-  let lastRev: number | null = null
-  for (let i = 0; i < plan.pages.length; i++) {
-    const page = plan.pages[i]
-    options.onProgress?.(`保存 ${i + 1}/${plan.pages.length}`)
-    const isIndex = i === 0
-    lastRev = await editPage(
-      api,
-      page.title,
-      page.text,
-      plan.mode === 'single'
-        ? summary
-        : `${summary}（${i + 1}/${plan.pages.length}）`,
-      isIndex ? options.baserevid : null,
-    )
+  for (let i = 1; i < plan.pages.length; i++) {
+    const part = plan.pages[i]!
+    options.onProgress?.('保存分片 ' + i + '/' + plan.partCount)
+    await editPage(api, part.title, part.text, summary + '（分片 ' + i + '/' + plan.partCount + '）')
   }
-  return { lastRevisionId: lastRev }
+  const index = plan.pages[0]!
+  options.onProgress?.('保存 ' + index.title)
+  const lastRevisionId = await editPage(api, index.title, index.text, summary, expected)
+  return { lastRevisionId }
 }
 
 export function previewUploadPlan(base: string, envelopeDoc: unknown): UploadPlan {

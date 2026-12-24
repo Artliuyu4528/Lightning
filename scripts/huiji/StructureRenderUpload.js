@@ -29,6 +29,24 @@
     return SD.normalizeBase(file.name.replace(/\.json$/i, ''))
   }
 
+  function validRevision(id) {
+    return typeof id === 'number' && isFinite(id) && Math.floor(id) === id && id > 0
+  }
+
+  function validPartCount(n) {
+    return typeof n === 'number' && isFinite(n) && n >= 1 && n <= 32 && Math.floor(n) === n
+  }
+
+  function isMissingPage(page) {
+    return !!(page && 'missing' in page && page.missing !== false)
+  }
+
+  function conflictError() {
+    var err = new Error('页面已变化，请重新加载')
+    err.code = 'editconflict'
+    return err
+  }
+
   function fetchIndexDoc(api, base, onOk, onErr) {
     var title = SD.indexTitle(base)
     api
@@ -36,109 +54,83 @@
         action: 'query',
         titles: title,
         prop: 'revisions',
-        rvprop: 'content',
+        rvprop: 'ids|content',
         rvslots: 'main',
         format: 'json'
       })
       .done(function (data) {
-        var pages = data.query && data.query.pages
-        if (!pages) {
-          onOk(null)
+        if (data && data.error) {
+          onErr(new Error(data.error.info || data.error.code || '页面查询失败'))
           return
         }
-        var page = pages[Object.keys(pages)[0]]
-        if (!page || page.missing) {
-          onOk(null)
+        var pages = data && data.query && data.query.pages
+        if (!pages) {
+          onErr(new Error('无法确认目标页面'))
+          return
+        }
+        var keys = Object.keys(pages)
+        var page = keys.length === 1 ? pages[keys[0]] : null
+        if (!page || 'invalid' in page) {
+          onErr(new Error('无法确认目标页面'))
+          return
+        }
+        if (isMissingPage(page)) {
+          onOk(null, null)
           return
         }
         var rev = page.revisions && page.revisions[0]
         var content = rev && rev.slots && rev.slots.main && rev.slots.main['*']
         if (!content) {
-          onOk(null)
+          onErr(new Error('无法读取目标页面正文'))
           return
         }
+        var doc
         try {
-          onOk(JSON.parse(content))
+          doc = JSON.parse(content)
         } catch (parseErr) {
-          onOk(null)
-        }
-      })
-      .fail(onErr)
-  }
-
-  function probeExistingPartCount(api, base, maxProbe, onOk, onErr) {
-    var titles = SD.probeLegacyPartTitles(base, maxProbe || 32)
-    api
-      .get({
-        action: 'query',
-        titles: titles.join('|'),
-        format: 'json'
-      })
-      .done(function (data) {
-        var pages = data.query && data.query.pages
-        if (!pages) {
-          onOk(0)
+          onErr(new Error('目标页面 JSON 解析失败'))
           return
         }
-        var max = 0
-        var id
-        for (id in pages) {
-          if (!Object.prototype.hasOwnProperty.call(pages, id)) {
-            continue
-          }
-          if (!pages[id].missing) {
-            var t = pages[id].title || ''
-            var m = /_(\d+)\.json$/i.exec(t)
-            if (m) {
-              max = Math.max(max, parseInt(m[1], 10))
-            }
-          }
+        if (!doc || typeof doc !== 'object' || Object.prototype.toString.call(doc) === '[object Array]') {
+          onErr(new Error('目标页面 JSON 格式无效'))
+          return
         }
-        onOk(max)
+        onOk(doc, validRevision(rev.revid) ? rev.revid : null)
       })
-      .fail(onErr)
+      .fail(function (err) {
+        onErr(err instanceof Error ? err : new Error(String(err)))
+      })
   }
 
-  function editPage(api, title, text, summary, onOk, onErr) {
+  function editPage(api, req, onOk, onErr) {
     api
-      .postWithToken('csrf', {
-        action: 'edit',
-        title: title,
-        text: text,
-        summary: summary,
-        format: 'json'
-      })
+      .postWithToken('csrf', req)
       .done(function (data) {
-        if (data.edit && data.edit.result === 'Success') {
+        if (data && data.edit && data.edit.result === 'Success') {
           onOk(data.edit)
           return
         }
-        if (data.error) {
-          onErr(new Error(data.error.info || data.error.code))
+        if (data && data.error) {
+          var code = data.error.code || ''
+          var err = new Error(
+            code === 'articleexists'
+              ? '目标页或分片已存在，请换名另存'
+              : data.error.info || code || '编辑失败'
+          )
+          err.code = code
+          onErr(err)
           return
         }
-        onErr(new Error('编辑失败: ' + (data.edit && data.edit.result)))
+        onErr(new Error('编辑失败: ' + (data && data.edit && data.edit.result)))
       })
-      .fail(onErr)
-  }
-
-  function deletePage(api, title, summary, onOk) {
-    api
-      .postWithToken('csrf', {
-        action: 'delete',
-        title: title,
-        reason: summary,
-        format: 'json'
-      })
-      .done(function (data) {
-        if (data.delete && data.delete.title) {
-          onOk(true)
+      .fail(function (err) {
+        if (err === 'articleexists') {
+          var existsErr = new Error('目标页或分片已存在，请换名另存')
+          existsErr.code = 'articleexists'
+          onErr(existsErr)
           return
         }
-        onOk(false)
-      })
-      .fail(function () {
-        onOk(false)
+        onErr(err instanceof Error ? err : new Error(String(err)))
       })
   }
 
@@ -167,6 +159,46 @@
     reader.readAsText(file, 'UTF-8')
   }
 
+  function publishPlan(api, plan, revisionId, logEl, onProgress, onDone, onErr) {
+    // 固定的旧式分片标题必须只创建（createonly），且不删除旧分片；最后才发布索引。
+    // 任一分片或索引冲突失败时，读者继续使用原索引，不会丢失历史分片。
+    var pages = plan.pages.slice(1).concat([plan.pages[0]])
+    var tasks = []
+    var i
+    for (i = 0; i < pages.length; i++) {
+      ;(function (page, idx, isIndex) {
+        tasks.push(function (next, fail) {
+          var step = idx + '/' + pages.length
+          onProgress('上传 ' + step)
+          if (logEl) {
+            log(logEl, '[' + step + '] ' + page.title)
+          }
+          var sum =
+            plan.mode === 'single'
+              ? 'StructureRender：上传结构数据'
+              : 'StructureRender：上传结构数据（' + step + '）'
+          var req = {
+            action: 'edit',
+            title: page.title,
+            text: page.text,
+            summary: sum,
+            format: 'json'
+          }
+          if (isIndex && revisionId !== null) {
+            req.baserevid = revisionId
+            req.nocreate = 1
+          } else {
+            req.createonly = 1
+          }
+          editPage(api, req, function () {
+            next()
+          }, fail)
+        })
+      })(pages[i], i + 1, i === pages.length - 1)
+    }
+    runTasksSequential(tasks, onDone, onErr)
+  }
+
   function runUpload(options, onDone, onErr) {
     var file = options.file
     var base = SD.normalizeBase(options.baseName || basenameFromFile(file))
@@ -175,7 +207,9 @@
     var onProgress = options.onProgress || function () {}
     var api = options.api || new mw.Api()
 
-    clearLog(logEl)
+    if (logEl) {
+      clearLog(logEl)
+    }
 
     if (file.size > SD.MAX_UPLOAD_FILE_BYTES) {
       onErr(
@@ -188,7 +222,9 @@
       return
     }
 
-    log(logEl, '读取文件…')
+    if (logEl) {
+      log(logEl, '读取文件…')
+    }
 
     readFileAsText(
       file,
@@ -207,91 +243,57 @@
           onErr(planErr)
           return
         }
-        if (plan.mode === 'single') {
-          log(logEl, '将单页上传（' + plan.pages[0].title + '）')
-        } else {
-          log(logEl, '将分 ' + plan.partCount + ' 片上传')
+        if (logEl) {
+          if (plan.mode === 'single') {
+            log(logEl, '将单页上传（' + plan.pages[0].title + '）')
+          } else {
+            log(logEl, '将分 ' + plan.partCount + ' 片上传')
+          }
         }
 
-        var existingIndex = null
-        var knownOldParts = 0
-
-        function executePlan() {
-          var toDelete = []
-          if (overwrite) {
-            toDelete = SD.cleanupTitlesForOverwrite(existingIndex, plan, knownOldParts)
-          }
-          var tasks = []
-          var di
-          for (di = 0; di < toDelete.length; di++) {
-            ;(function (delTitle) {
-              tasks.push(function (next) {
-                onProgress('删除 ' + delTitle)
-                deletePage(api, delTitle, 'StructureRender 上传覆盖：移除过时分片', function () {
-                  next()
-                })
-              })
-            })(toDelete[di])
-          }
-          var pi
-          for (pi = 0; pi < plan.pages.length; pi++) {
-            ;(function (page, idx) {
-              tasks.push(function (next, err) {
-                onProgress('上传 ' + idx + '/' + plan.pages.length)
-                log(logEl, '[' + idx + '/' + plan.pages.length + '] ' + page.title)
-                var sum =
-                  plan.mode === 'single'
-                    ? 'StructureRender：上传结构数据'
-                    : 'StructureRender：上传结构数据（分片 ' + idx + '/' + plan.pages.length + '）'
-                editPage(api, page.title, page.text, sum, function () {
-                  next()
-                }, err)
-              })
-            })(plan.pages[pi], pi + 1)
-          }
-          if (toDelete.length) {
-            log(logEl, '覆盖：清理旧分片 ' + toDelete.length + ' 页…')
-          }
-          runTasksSequential(tasks, function () {
-            log(logEl, '完成。词条请使用 data-wsr-structure="' + base + '"')
-            onDone({ plan: plan, base: base })
-          }, onErr)
-        }
-
-        if (!overwrite) {
-          fetchIndexDoc(api, base, function (idx) {
-            if (idx) {
-              onErr(
-                new Error(
-                  '已存在 ' +
-                    SD.indexTitle(base) +
-                    '。勾选「覆盖已有数据」后再上传，或换一个结构名称。'
-                )
-              )
-              return
-            }
-            executePlan()
-          }, onErr)
-          return
-        }
-
-        fetchIndexDoc(api, base, function (idx) {
-          existingIndex = idx
-          if (idx && SD.isMultipartIndex(idx)) {
-            knownOldParts = idx.partCount
-            if (knownOldParts > 0) {
-              log(logEl, '检测到旧分片约 ' + knownOldParts + ' 页')
-            }
-            executePlan()
+        fetchIndexDoc(api, base, function (idx, revisionId) {
+          if (options.expectedRevision !== undefined && options.expectedRevision !== revisionId) {
+            onErr(conflictError())
             return
           }
-          probeExistingPartCount(api, base, 32, function (n) {
-            knownOldParts = n
-            if (knownOldParts > 0) {
-              log(logEl, '检测到旧分片约 ' + knownOldParts + ' 页')
+          if (idx && !overwrite) {
+            onErr(
+              new Error(
+                '已存在 ' +
+                  SD.indexTitle(base) +
+                  '。勾选「覆盖已有数据」后再上传，或换一个结构名称。'
+              )
+            )
+            return
+          }
+          if (idx && revisionId === null) {
+            onErr(new Error('无法确认原页面修订号，已取消覆盖'))
+            return
+          }
+          if (idx && idx.documentFormat === SD.MULTIPART) {
+            if (!validPartCount(idx.partCount)) {
+              onErr(new Error('旧分片索引无效，已取消覆盖'))
+              return
             }
-            executePlan()
-          }, onErr)
+            if (plan.mode === 'multipart') {
+              onErr(new Error('同名分片仍在使用。请换一个新结构名称，或缩小文件后改为单页。'))
+              return
+            }
+          }
+          publishPlan(
+            api,
+            plan,
+            revisionId,
+            logEl,
+            onProgress,
+            function () {
+              if (logEl) {
+                log(logEl, '完成。词条请使用 data-wsr-structure="' + base + '"')
+              }
+              onDone({ plan: plan, base: base })
+            },
+            onErr
+          )
         }, onErr)
       },
       onErr
