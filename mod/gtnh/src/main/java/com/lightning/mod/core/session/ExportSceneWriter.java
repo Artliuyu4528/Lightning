@@ -410,6 +410,27 @@ public final class ExportSceneWriter {
     }
 
     /**
+     * 两段导出终态落盘实现：先在内存中完成 Plain/Envelope 序列化与 Envelope 体积上限校验，
+     * 通过后再以同目录临时文件原子替换目标文件（并拒绝写入符号链接），避免编码超限或异常破坏同名旧成品。
+     */
+    public static File writeBakedExportFile(File exportDir, String fileName, JsonObject bakedRoot, boolean writeRaw,
+        int maxEnvelopeBodyBytes) throws IOException {
+        if (bakedRoot == null) {
+            throw new IllegalArgumentException("bakedRoot 不能为 null");
+        }
+        String safeFileName = requireSafeExportJsonFileName(fileName);
+        String serialized;
+        if (writeRaw) {
+            bakedRoot.addProperty("documentFormat", "Plain");
+            serialized = GSON.toJson(bakedRoot);
+        } else {
+            JsonObject envelope = SceneEnvelopeBuilder.toEnvelope(bakedRoot, maxEnvelopeBodyBytes);
+            serialized = COMPACT.toJson(envelope);
+        }
+        return writeJsonFile(exportDir, safeFileName, serialized.getBytes(StandardCharsets.UTF_8));
+    }
+
+    /**
      * 写盘（不登记；登记是 cp 侧 {@code ArtifactStore} 的职责）。
      *
      * @param outDir        产物目录（调用方给出：命令通道传 {@code structure_exports}，cp 传 run 目录内子目录）

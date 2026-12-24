@@ -421,7 +421,10 @@ public final class CmdExecAction implements ControlAction {
         JsonArray arr = new JsonArray();
         if ("export".equals(sub)) {
             // 产物路径要等命令跑完才知道（outputName 可被 setname 改过）：从回报里读回权威路径。
-            String path = firstMatch(r.replyText(), "已写出场景文件: ");
+            String path = firstMatch(r.replyText(), "已提交客户端烘焙导出（完成后写入）: ");
+            if (path == null) {
+                path = firstMatch(r.replyText(), "已写出场景文件: ");
+            }
             if (path == null) {
                 addArtifact(
                     arr,
@@ -430,7 +433,7 @@ public final class CmdExecAction implements ControlAction {
                     false,
                     null,
                     null,
-                    "命令回报里没有「已写出场景文件: 」行——命令语义失败（无选区/无帧），本次无产物");
+                    "命令回报里没有导出目标路径行——命令语义失败（无选区/无帧/超单包上限），本次无产物");
                 return arr;
             }
             File src = new File(path);
@@ -439,22 +442,25 @@ public final class CmdExecAction implements ControlAction {
                 addArtifact(arr, "scene-file", path, src.isFile(), null, null, "未开 run（无可登记目标），只声明路径");
                 return arr;
             }
-            // 延迟登记：等客户端 enrich 把它覆盖成 Envelope（或显式 Plain/Raw）后再复制。
+            com.lightning.mod.core.session.SceneExportTracker.Record rec = com.lightning.mod.core.session.SceneExportTracker
+                .latest(src.getName());
+            // 延迟登记：等本次客户端烘焙原子落盘为 Envelope（或显式 Plain/Raw）后再复制；
+            // 关联导出追踪记录，避免同名旧成品在本次失败或未完成时被误登记为新产物。
             CommandArtifactRegistrar.enqueue(
                 new CommandArtifactRegistrar.SceneFile(
                     src,
                     run.runId(),
                     rel,
-                    CommandArtifactRegistrar.DEFAULT_DEADLINE_TICKS));
+                    CommandArtifactRegistrar.DEFAULT_DEADLINE_TICKS,
+                    rec));
             addArtifact(
                 arr,
                 "scene-file",
                 rel,
-                src.isFile(),
+                false,
                 null,
                 null,
-                "已排入延迟登记（deferred）：服务端先写 scan 中间态，客户端下一个 tick 用 enrich 覆盖为 baked+Envelope；"
-                    + "等它成为终态后复制进 run 并登记 sha256（见 cp-export 事件与 run 清单）");
+                "已排入延迟登记（deferred）：服务端已内存投递扫描数据，等客户端烘焙原子落盘为 baked+Envelope 后" + "复制进 run 并登记 sha256（失败时保留同名旧文件且不登记）");
             return arr;
         }
         if ("dump".equals(sub)) {

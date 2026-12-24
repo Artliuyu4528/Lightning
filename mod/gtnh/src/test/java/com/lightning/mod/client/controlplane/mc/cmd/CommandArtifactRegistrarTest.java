@@ -190,4 +190,56 @@ public class CommandArtifactRegistrarTest {
         CommandArtifactRegistrar.clearForTest();
         assertEquals(0, CommandArtifactRegistrar.size());
     }
+
+    /**
+     * 磁盘上已有同名旧成品时，关联 {@link com.lightning.mod.core.session.SceneExportTracker.Record} 的
+     * {@link CommandArtifactRegistrar.SceneFile} 在 PENDING 或 FAILED 状态绝不得将旧成品误判就绪或登记。
+     */
+    @Test
+    public void trackedSceneFileNeverRegistersStaleOldArtifactOnPendingOrFailure() throws Exception {
+        com.lightning.mod.core.session.SceneExportTracker.clearForTest();
+        try {
+            File dir = tempDir();
+            File src = new File(dir, "demo.json");
+            byte[] oldEnv = "{\"documentFormat\":\"Envelope\",\"payloadEncoding\":\"gzip+base64\",\"meta\":{\"id\":\"old\"},\"payload\":\"e30=\"}"
+                .getBytes(StandardCharsets.UTF_8);
+            Files.write(src.toPath(), oldEnv);
+
+            com.lightning.mod.core.session.SceneExportTracker.Record rec = com.lightning.mod.core.session.SceneExportTracker
+                .begin("demo.json");
+            CommandArtifactRegistrar.SceneFile tracked = new CommandArtifactRegistrar.SceneFile(
+                src,
+                "run-5",
+                "cmd-exec/demo.json",
+                100,
+                rec);
+
+            assertFalse("PENDING 期间即使磁盘已有同名旧 Envelope 也不得判为就绪", tracked.ready());
+            assertEquals("PENDING 期间 bytes() 必须返回 null，防止超时误登记旧文件", null, tracked.bytes());
+
+            com.lightning.mod.core.session.SceneExportTracker.markFailed("demo.json", "Envelope 超过上限");
+            assertTrue("客户端失败后 failed() 必须为真", tracked.failed());
+            assertFalse("失败后不得判为就绪", tracked.ready());
+            assertEquals("失败后不得读取同名旧成品字节", null, tracked.bytes());
+
+            // 再次导出并成功替换新文件后，才允许就绪并读取新字节
+            com.lightning.mod.core.session.SceneExportTracker.Record rec2 = com.lightning.mod.core.session.SceneExportTracker
+                .begin("demo.json");
+            CommandArtifactRegistrar.SceneFile tracked2 = new CommandArtifactRegistrar.SceneFile(
+                src,
+                "run-6",
+                "cmd-exec/demo.json",
+                100,
+                rec2);
+            byte[] newEnv = "{\"documentFormat\":\"Envelope\",\"payloadEncoding\":\"gzip+base64\",\"meta\":{\"id\":\"new\"},\"payload\":\"e30=\"}"
+                .getBytes(StandardCharsets.UTF_8);
+            Files.write(src.toPath(), newEnv);
+            com.lightning.mod.core.session.SceneExportTracker.markSucceeded("demo.json", src);
+            assertFalse(tracked2.failed());
+            assertTrue("本次导出成功落盘后应判为就绪", tracked2.ready());
+            assertTrue(java.util.Arrays.equals(newEnv, tracked2.bytes()));
+        } finally {
+            com.lightning.mod.core.session.SceneExportTracker.clearForTest();
+        }
+    }
 }

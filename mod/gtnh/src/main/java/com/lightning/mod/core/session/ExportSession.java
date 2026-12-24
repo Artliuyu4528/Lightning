@@ -885,15 +885,32 @@ public final class ExportSession {
      * <p>
      * 老路径 {@code structure_exports/} 目前<b>只服务尚未搬迁的命令通道</b>，其删除另行安排。
      */
-    public String exportToFile() throws IOException {
+    /** 内存构造的扫描中间态导出负载（不覆写最终成品文件，供网络发往客户端烘焙落盘）。 */
+    public static final class ScanExport {
+
+        public final String fileName;
+        public final File targetFile;
+        public final byte[] utf8Bytes;
+
+        ScanExport(String fileName, File targetFile, byte[] utf8Bytes) {
+            this.fileName = fileName;
+            this.targetFile = targetFile;
+            this.utf8Bytes = utf8Bytes;
+        }
+    }
+
+    /**
+     * 在内存中生成扫描中间态 JSON 与目标文件名，<b>不触碰磁盘上已有的同名成品</b>。
+     * <p>
+     * 命令与工具导出统一走本入口：先将扫描数据发给客户端烘焙并完成 Envelope 体积校验，
+     * 终态就绪后再原子替换 {@code structure_exports/<name>.json}，避免烘焙/超限失败破坏已有成品。
+     */
+    public ScanExport buildScanExport() {
         synchronized (LOCK) {
-            File dir = new File("structure_exports");
-            if (!dir.exists() && !dir.mkdirs()) {
-                throw new IOException("无法创建目录: " + dir.getAbsolutePath());
-            }
             if (frameJson.isEmpty()) {
                 throw new IllegalStateException("无缓冲数据，请先 record");
             }
+            String safeFileName = ExportSceneWriter.safeExportJsonFileName(outputName);
             ExportSceneWriter.Meta meta = new ExportSceneWriter.Meta();
             meta.structureId = structureId;
             meta.label = structureId;
@@ -908,8 +925,18 @@ public final class ExportSession {
             }
             // 命令通道：不传 provenance/exportId ⇒ 产物正文与搬迁前逐字节一致（有单测锁这一点）
             JsonObject doc = ExportSceneWriter.buildDocument(meta, bodies, ExportSceneWriter.Shape.AUTO, null, null);
-            String json = GSON.toJson(doc);
-            File out = ExportSceneWriter.writeTextTo(dir, outputName, json);
+            byte[] utf8 = GSON.toJson(doc)
+                .getBytes(StandardCharsets.UTF_8);
+            File dir = new File("structure_exports");
+            return new ScanExport(safeFileName, new File(dir, safeFileName), utf8);
+        }
+    }
+
+    public String exportToFile() throws IOException {
+        synchronized (LOCK) {
+            ScanExport scan = buildScanExport();
+            File dir = new File("structure_exports");
+            File out = ExportSceneWriter.writeJsonFile(dir, scan.fileName, scan.utf8Bytes);
             return out.getAbsolutePath();
         }
     }

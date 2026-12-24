@@ -444,6 +444,113 @@ public class ExportSceneWriterTest {
         }
     }
 
+    /**
+     * 两段同名导出防丢旧成品回归测试：
+     * 覆盖「重复同名导出成功」「烘焙后 Envelope 超限失败」「烘焙阶段异常」三种结果，
+     * 比较失败前后磁盘上的已有成品字节必须逐字节保持不变。
+     */
+    @Test
+    public void twoStageSameNameExportPreservesExistingFileOnFailureAndReplacesOnSuccess() throws Exception {
+        java.nio.file.Path tmp = java.nio.file.Files.createTempDirectory("sde-two-stage-export");
+        SceneExportTracker.clearForTest();
+        ExportSession s = ExportSession.get();
+        try {
+            s.clearFramesForTest();
+            s.setOutputName("demo");
+            s.registerFrameForTest(0, "{\"geometryPhase\":\"scan\",\"id\":\"demo\",\"cellGrid\":[[[0]]]}");
+
+            // 磁盘上已有同名旧成品
+            byte[] oldFinishedBytes = "{\"documentFormat\":\"Envelope\",\"payloadEncoding\":\"gzip+base64\",\"meta\":{\"id\":\"old\"},\"payload\":\"e30=\"}"
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            java.io.File target = ExportSceneWriter.writeJsonFile(tmp.toFile(), "demo.json", oldFinishedBytes);
+
+            // 1) 服务端 buildScanExport 仅在内存构造扫描数据，绝不提前覆盖磁盘旧成品
+            ExportSession.ScanExport scan = s.buildScanExport();
+            assertEquals("demo.json", scan.fileName);
+            assertTrue(scan.utf8Bytes.length > 0);
+            assertTrue(
+                "服务端内存构造扫描包时不得修改磁盘旧成品",
+                java.util.Arrays.equals(oldFinishedBytes, java.nio.file.Files.readAllBytes(target.toPath())));
+
+            // 验证 PacketEnrichExportedScene 编解码往返
+            com.lightning.mod.network.packet.PacketEnrichExportedScene pktOut = new com.lightning.mod.network.packet.PacketEnrichExportedScene(
+                scan.fileName,
+                scan.utf8Bytes,
+                false);
+            io.netty.buffer.ByteBuf buf = io.netty.buffer.Unpooled.buffer();
+            pktOut.toBytes(buf);
+            com.lightning.mod.network.packet.PacketEnrichExportedScene pktIn = new com.lightning.mod.network.packet.PacketEnrichExportedScene();
+            pktIn.fromBytes(buf);
+            buf.release();
+            assertEquals("demo.json", pktIn.fileName);
+            assertTrue(java.util.Arrays.equals(scan.utf8Bytes, pktIn.utf8Json));
+
+            // 2) 烘焙后 Envelope 超限失败：旧成品逐字节保留，追踪器记 FAILED
+            SceneExportTracker.Record recOver = SceneExportTracker.begin(pktIn.fileName);
+            JsonObject bakedBig = new JsonParser()
+                .parse(new String(pktIn.utf8Json, java.nio.charset.StandardCharsets.UTF_8))
+                .getAsJsonObject();
+            bakedBig.addProperty("geometryPhase", "baked");
+            bakedBig.add("blockPalette", new JsonArray());
+            try {
+                ExportSceneWriter.writeBakedExportFile(tmp.toFile(), pktIn.fileName, bakedBig, false, 16);
+                fail("超限时必须拒绝写入");
+            } catch (IllegalArgumentException expected) {
+                SceneExportTracker.markFailed(pktIn.fileName, expected.getMessage());
+            }
+            assertEquals(SceneExportTracker.State.FAILED, recOver.state());
+            assertTrue(
+                "Envelope 超限失败后已有旧成品必须逐字节原样保留",
+                java.util.Arrays.equals(oldFinishedBytes, java.nio.file.Files.readAllBytes(target.toPath())));
+
+            // 3) 烘焙阶段异常（未到写盘）：旧成品同样逐字节保留，追踪器记 FAILED
+            SceneExportTracker.Record recErr = SceneExportTracker.begin(pktIn.fileName);
+            try {
+                throw new RuntimeException("simulated baking error");
+            } catch (RuntimeException expected) {
+                SceneExportTracker.markFailed(pktIn.fileName, expected.getMessage());
+            }
+            assertEquals(SceneExportTracker.State.FAILED, recErr.state());
+            assertTrue(
+                "烘焙异常后已有旧成品必须逐字节原样保留",
+                java.util.Arrays.equals(oldFinishedBytes, java.nio.file.Files.readAllBytes(target.toPath())));
+
+            // 4) 重复同名导出成功：原子替换为新成品，追踪器记 SUCCEEDED
+            SceneExportTracker.Record recOk = SceneExportTracker.begin(pktIn.fileName);
+            JsonObject bakedOk = new JsonParser()
+                .parse(new String(pktIn.utf8Json, java.nio.charset.StandardCharsets.UTF_8))
+                .getAsJsonObject();
+            bakedOk.addProperty("geometryPhase", "baked");
+            bakedOk.addProperty("id", "demo-v2");
+            bakedOk.add("blockPalette", new JsonArray());
+            java.io.File written = ExportSceneWriter.writeBakedExportFile(
+                tmp.toFile(),
+                pktIn.fileName,
+                bakedOk,
+                false,
+                com.lightning.mod.client.export.SceneEnvelopeBuilder.MAX_ENVELOPE_BODY_BYTES);
+            SceneExportTracker.markSucceeded(pktIn.fileName, written);
+            assertEquals(SceneExportTracker.State.SUCCEEDED, recOk.state());
+            byte[] newBytes = java.nio.file.Files.readAllBytes(target.toPath());
+            assertFalse("成功后应替换为新成品", java.util.Arrays.equals(oldFinishedBytes, newBytes));
+            JsonObject newEnv = new JsonParser().parse(new String(newBytes, java.nio.charset.StandardCharsets.UTF_8))
+                .getAsJsonObject();
+            assertEquals(
+                "Envelope",
+                newEnv.get("documentFormat")
+                    .getAsString());
+            assertEquals(
+                "demo-v2",
+                newEnv.getAsJsonObject("meta")
+                    .get("id")
+                    .getAsString());
+        } finally {
+            s.clearFramesForTest();
+            SceneExportTracker.clearForTest();
+            deleteRecursively(tmp.toFile());
+        }
+    }
+
     private static void deleteRecursively(java.io.File f) {
         java.io.File[] kids = f.listFiles();
         if (kids != null) {

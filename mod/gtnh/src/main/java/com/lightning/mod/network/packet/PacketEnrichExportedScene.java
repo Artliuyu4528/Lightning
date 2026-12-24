@@ -10,7 +10,7 @@ import io.netty.buffer.ByteBuf;
  */
 public class PacketEnrichExportedScene implements IMessage {
 
-    private static final int MAX_PAYLOAD = 64 * 1024 * 1024;
+    public static final int MAX_PAYLOAD = 64 * 1024 * 1024;
 
     public String fileName;
     public byte[] utf8Json;
