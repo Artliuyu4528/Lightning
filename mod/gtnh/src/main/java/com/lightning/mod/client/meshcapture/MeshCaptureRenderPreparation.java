@@ -2,6 +2,7 @@ package com.lightning.mod.client.meshcapture;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -79,6 +80,8 @@ public final class MeshCaptureRenderPreparation {
         }
     }
 
+    /** 仅供无作用域的旧 Hook 使用。捕获绘制请使用 {@link #enterBlockRender(RenderBlocks)}。 */
+    @Deprecated
     public static void beforeBlockRender(RenderBlocks primary) {
         for (Hook h : HOOKS) {
             try {
@@ -159,6 +162,63 @@ public final class MeshCaptureRenderPreparation {
     }
 
     /**
+     * AE2 rv3-beta-1104 的 setPass(0) 将这三个 int 字段同时清零。只写能保存的字段，
+     * 避免在其他版本上触发未知副作用，退出时也不能再调用会重置计数器的 setPass。
+     */
+    static final class BusPassFields {
+
+        private final Field[] fields;
+
+        BusPassFields(Class<?> type) {
+            List<Field> found = new ArrayList<>(3);
+            for (String name : new String[] { "currentPass", "renderingForPass", "itemsRendered" }) {
+                try {
+                    Field field = type.getDeclaredField(name);
+                    int modifiers = field.getModifiers();
+                    if (field.getType() == int.class && !Modifier.isStatic(modifiers) && !Modifier.isFinal(modifiers)) {
+                        field.setAccessible(true);
+                        found.add(field);
+                    }
+                } catch (NoSuchFieldException ignored) {
+                    // 旧版本可能缺少辅助字段。
+                }
+                if (found.isEmpty()) {
+                    break; // 缺少可还原的 currentPass 时跳过整个 pass 调整。
+                }
+            }
+            fields = found.toArray(new Field[0]);
+        }
+
+        Scope apply(Object helper) throws IllegalAccessException {
+            if (helper == null || fields.length == 0) {
+                return NOOP_SCOPE;
+            }
+            int[] saved = new int[fields.length];
+            for (int i = 0; i < fields.length; i++) {
+                saved[i] = fields[i].getInt(helper);
+            }
+            Scope restore = () -> {
+                for (int i = 0; i < fields.length; i++) {
+                    try {
+                        fields[i].setInt(helper, saved[i]);
+                    } catch (IllegalAccessException ignored) {
+                        // 单个字段还原失败不影响其余字段。
+                    }
+                }
+            };
+            try {
+                for (Field field : fields) {
+                    field.setInt(helper, 0);
+                }
+                return restore;
+            } catch (IllegalAccessException e) {
+                restore.close();
+                throw e;
+            }
+        }
+    }
+
+    /**
      * 内置 Hook：反射探测「委托到 ThreadLocal {@link RenderBlocks} 且依赖渲染 pass 状态」的常见实现；若相关类存在则同步 pass、全侧面与
      * blockAccess，并在 {@link Scope#close()} 中恢复原值。未安装对应模组时为空操作。
      */
@@ -167,14 +227,13 @@ public final class MeshCaptureRenderPreparation {
         private final Object resolveLock = new Object();
         private volatile boolean resolved;
         private Field busHelperInstancesField;
-        private Method busHelperSetPassMethod;
-        private Field busHelperCurrentPassField;
+        private BusPassFields busPassFields;
         private Field busRendererInstanceField;
         private Method busRendererGetRendererMethod;
 
         @Override
         public void prepare(RenderBlocks primary) {
-            prepareScoped(primary);
+            // 旧入口没有恢复句柄，不能安全地修改 ThreadLocal 状态。
         }
 
         @Override
@@ -185,21 +244,12 @@ public final class MeshCaptureRenderPreparation {
                     resolved = true;
                 }
             }
-            Object helperRef = null;
-            boolean hasPrevPass = false;
-            int prevPass = 0;
-            if (busHelperSetPassMethod != null && busHelperInstancesField != null) {
+            Scope passScope = NOOP_SCOPE;
+            if (busHelperInstancesField != null && busPassFields != null) {
                 try {
-                    @SuppressWarnings("unchecked")
-                    ThreadLocal<Object> tl = (ThreadLocal<Object>) busHelperInstancesField.get(null);
-                    Object helper = tl != null ? tl.get() : null;
-                    if (helper != null) {
-                        if (busHelperCurrentPassField != null) {
-                            prevPass = busHelperCurrentPassField.getInt(helper);
-                            hasPrevPass = true;
-                        }
-                        busHelperSetPassMethod.invoke(helper, 0);
-                        helperRef = helper;
+                    ThreadLocal<?> tl = (ThreadLocal<?>) busHelperInstancesField.get(null);
+                    if (tl != null) {
+                        passScope = busPassFields.apply(tl.get());
                     }
                 } catch (Throwable ignored) {
                     // 类未加载或 API 变更
@@ -219,28 +269,19 @@ public final class MeshCaptureRenderPreparation {
                     // ignore
                 }
             }
-            if (rbScope == NOOP_SCOPE && (!hasPrevPass || helperRef == null)) {
-                return NOOP_SCOPE;
+            if (rbScope == NOOP_SCOPE) {
+                return passScope;
+            }
+            if (passScope == NOOP_SCOPE) {
+                return rbScope;
             }
             final Scope finalRbScope = rbScope;
-            final Object finalHelper = helperRef;
-            final boolean restorePass = hasPrevPass;
-            final int savedPass = prevPass;
-            return new Scope() {
-
-                @Override
-                public void close() {
-                    try {
-                        finalRbScope.close();
-                    } finally {
-                        if (restorePass && finalHelper != null && busHelperSetPassMethod != null) {
-                            try {
-                                busHelperSetPassMethod.invoke(finalHelper, Integer.valueOf(savedPass));
-                            } catch (Throwable ignored) {
-                                // ignore
-                            }
-                        }
-                    }
+            final Scope finalPassScope = passScope;
+            return () -> {
+                try {
+                    finalRbScope.close();
+                } finally {
+                    finalPassScope.close();
                 }
             };
         }
@@ -249,18 +290,10 @@ public final class MeshCaptureRenderPreparation {
             try {
                 Class<?> busHelper = Class.forName("appeng.client.render.BusRenderHelper");
                 busHelperInstancesField = busHelper.getField("instances");
-                busHelperSetPassMethod = busHelper.getMethod("setPass", int.class);
-                try {
-                    Field passField = busHelper.getDeclaredField("currentPass");
-                    passField.setAccessible(true);
-                    busHelperCurrentPassField = passField;
-                } catch (Throwable ignored) {
-                    busHelperCurrentPassField = null;
-                }
+                busPassFields = new BusPassFields(busHelper);
             } catch (Throwable t) {
                 busHelperInstancesField = null;
-                busHelperSetPassMethod = null;
-                busHelperCurrentPassField = null;
+                busPassFields = null;
             }
             try {
                 Class<?> busRenderer = Class.forName("appeng.client.render.BusRenderer");

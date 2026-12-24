@@ -21,6 +21,68 @@ import org.junit.Test;
  */
 public class MeshCaptureRenderPreparationTest {
 
+    private static final class BusHelper {
+
+        private int currentPass = 1;
+        private int renderingForPass = 2;
+        private int itemsRendered = 17;
+    }
+
+    @Test
+    public void busPassRestoresCountersAcrossNestedRendersAndExceptions() throws Exception {
+        BusHelper helper = new BusHelper();
+        MeshCaptureRenderPreparation.BusPassFields fields = new MeshCaptureRenderPreparation.BusPassFields(
+            BusHelper.class);
+        try (MeshCaptureRenderPreparation.Scope outer = fields.apply(helper)) {
+            assertEquals(0, helper.currentPass);
+            assertEquals(0, helper.renderingForPass);
+            assertEquals(0, helper.itemsRendered);
+            helper.renderingForPass = 1;
+            helper.itemsRendered = 4;
+            try (MeshCaptureRenderPreparation.Scope inner = fields.apply(helper)) {
+                assertEquals(0, helper.renderingForPass);
+                assertEquals(0, helper.itemsRendered);
+                helper.currentPass = 9;
+                helper.itemsRendered = 10;
+                throw new IllegalStateException("simulated ISBRH failure");
+            } catch (IllegalStateException expected) {
+                assertEquals(0, helper.currentPass);
+                assertEquals(1, helper.renderingForPass);
+                assertEquals(4, helper.itemsRendered);
+            }
+        }
+        assertEquals(1, helper.currentPass);
+        assertEquals(2, helper.renderingForPass);
+        assertEquals(17, helper.itemsRendered);
+    }
+
+    @Test
+    public void busPassHandlesOlderHelpersWithoutLeakingState() throws Exception {
+        class OlderHelper {
+
+            private int currentPass = 1;
+            private int itemsRendered = 42;
+        }
+        OlderHelper older = new OlderHelper();
+        try (MeshCaptureRenderPreparation.Scope ignored = new MeshCaptureRenderPreparation.BusPassFields(
+            OlderHelper.class).apply(older)) {
+            assertEquals(0, older.currentPass);
+            assertEquals(0, older.itemsRendered);
+        }
+        assertEquals(1, older.currentPass);
+        assertEquals(42, older.itemsRendered);
+
+        class UnknownHelper {
+
+            private int itemsRendered = 12;
+        }
+        UnknownHelper unknown = new UnknownHelper();
+        assertSame(
+            MeshCaptureRenderPreparation.NOOP_SCOPE,
+            new MeshCaptureRenderPreparation.BusPassFields(UnknownHelper.class).apply(unknown));
+        assertEquals(12, unknown.itemsRendered);
+    }
+
     private static final class StubBlockAccess implements IBlockAccess {
 
         @Override
