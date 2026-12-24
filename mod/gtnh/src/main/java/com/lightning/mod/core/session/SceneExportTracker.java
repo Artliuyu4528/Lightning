@@ -4,6 +4,7 @@ import java.io.File;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 
 /**
  * 追踪命令/工具发起的「服务端扫描 → 客户端烘焙落盘」两段导出生命周期。
@@ -34,6 +35,7 @@ public final class SceneExportTracker {
         private volatile State state = State.PENDING;
         private volatile File writtenFile;
         private volatile String error;
+        private Consumer<File> onWritten;
 
         Record(long id, String fileName) {
             this.id = id;
@@ -60,12 +62,30 @@ public final class SceneExportTracker {
             return error;
         }
 
+        /**
+         * 在客户端写入前订阅，成功时同步读取该任务的成品。完成后再订阅无法保证路径仍指向
+         * 本次写入，因此不补发。追踪表在回调后释放订阅，不长期持有文件内容。
+         */
+        public synchronized void onWritten(Consumer<File> listener) {
+            if (state == State.PENDING) {
+                onWritten = onWritten == null ? listener : onWritten.andThen(listener);
+            }
+        }
+
         synchronized void succeed(File file) {
             if (this.state != State.PENDING) {
                 return;
             }
             this.writtenFile = file;
             this.error = null;
+            if (onWritten != null) {
+                try {
+                    onWritten.accept(file);
+                } catch (RuntimeException ignored) {
+                    // 控制面读取失败不能改变客户端已经写入成功的事实。
+                }
+                onWritten = null;
+            }
             this.state = State.SUCCEEDED;
         }
 
@@ -74,6 +94,7 @@ public final class SceneExportTracker {
                 return;
             }
             this.error = message == null || message.isEmpty() ? "导出失败" : message;
+            onWritten = null;
             this.state = State.FAILED;
         }
     }

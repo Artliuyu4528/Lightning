@@ -865,36 +865,14 @@ public final class ExportSession {
         }
     }
 
-    /**
-     * 写出结构 JSON 到 {@code structure_exports}（仅场景数据；注册表请用 {@link #requestRegistryDump()}）。
-     *
-     * <p>
-     * <b>产物路径事实</b>：这里是<b>CWD 相对路径</b>
-     * {@code structure_exports/}，而 {@code runClient} 下进程 CWD 恰等于 {@code mcDataDir}，
-     * 于是它与客户端 enrich 写的 {@code new File(mcDataDir,"structure_exports")}（{@code MeshCaptureService}）
-     * <b>指向同一目录、同一文件</b>——服务端先写、客户端随后覆盖。
-     *
-     * <p>
-     * <b>本版改动（口径）</b>：本方法现在把「帧集合 → 文档」与「文档 → 字节」两段交给
-     * {@link ExportSceneWriter}（<b>唯一</b>实现），并用 {@link ExportSceneWriter.Shape#AUTO} 形态，
-     * 使本命令通道的行为<b>逐字节不变</b>——{@code AUTO} 就是原来的隐函数
-     * （{@code frameJson.size()==1 && containsKey(0)} → 单结构；否则 World 多帧）。
-     * cp 通道（{@code export.scene}）走同一个写入器，但形态恒 {@code world}（形态统一），
-     * 且落点是它自己的 run 目录、带哈希登记（单一归属）。
-     *
-     * <p>
-     * 老路径 {@code structure_exports/} 目前<b>只服务尚未搬迁的命令通道</b>，其删除另行安排。
-     */
-    /** 内存构造的扫描中间态导出负载（不覆写最终成品文件，供网络发往客户端烘焙落盘）。 */
+    /** 服务端仅生成文件名与扫描数据，最终路径由接收数据的客户端决定。 */
     public static final class ScanExport {
 
         public final String fileName;
-        public final File targetFile;
         public final byte[] utf8Bytes;
 
-        ScanExport(String fileName, File targetFile, byte[] utf8Bytes) {
+        ScanExport(String fileName, byte[] utf8Bytes) {
             this.fileName = fileName;
-            this.targetFile = targetFile;
             this.utf8Bytes = utf8Bytes;
         }
     }
@@ -927,11 +905,11 @@ public final class ExportSession {
             JsonObject doc = ExportSceneWriter.buildDocument(meta, bodies, ExportSceneWriter.Shape.AUTO, null, null);
             byte[] utf8 = GSON.toJson(doc)
                 .getBytes(StandardCharsets.UTF_8);
-            File dir = new File("structure_exports");
-            return new ScanExport(safeFileName, new File(dir, safeFileName), utf8);
+            return new ScanExport(safeFileName, utf8);
         }
     }
 
+    /** 直接保存扫描中间态的旧接口。游戏命令通过 {@link #buildScanExport()} 向客户端投递。 */
     public String exportToFile() throws IOException {
         synchronized (LOCK) {
             ScanExport scan = buildScanExport();

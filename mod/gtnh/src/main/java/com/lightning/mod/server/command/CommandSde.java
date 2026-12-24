@@ -27,6 +27,10 @@ import com.lightning.mod.server.web.SdeWebServer;
 
 public class CommandSde extends CommandBase {
 
+    /** 集成服 cmd.exec 根据这两行关联客户端写入结果。 */
+    public static final String EXPORT_FILE_REPLY = "已提交客户端烘焙导出，文件名:";
+    public static final String EXPORT_ID_REPLY = "导出任务ID:";
+
     @Override
     public String getCommandName() {
         return "sde";
@@ -207,9 +211,8 @@ public class CommandSde extends CommandBase {
                         SceneExportTracker.markSendFailed(exportRec, ex.getMessage());
                         throw ex;
                     }
-                    sender.addChatMessage(
-                        new ChatComponentText("SDE: 已提交客户端烘焙导出（完成后写入）: " + scan.targetFile.getAbsolutePath()));
-                    sender.addChatMessage(new ChatComponentText("SDE: 导出任务ID: " + exportRec.id()));
+                    sender.addChatMessage(new ChatComponentText("SDE: " + EXPORT_FILE_REPLY + " " + scan.fileName));
+                    sender.addChatMessage(new ChatComponentText("SDE: " + EXPORT_ID_REPLY + " " + exportRec.id()));
                     break;
                 case "dump":
                     if (!checkPlayer(sender)) return;
