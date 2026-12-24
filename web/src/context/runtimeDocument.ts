@@ -53,6 +53,14 @@ export { MULTIBLOCK_DOCUMENT_SHAPE, MultiblockParseError, multiblockVariantKey }
 
 export const AIR_PALETTE_INDEX = 0
 
+/** V2 局部表文档的根表也可能是首帧副本，只有确实引用根表的帧才需要共享编码。 */
+function usesSharedFramePalette(raw: Readonly<Record<string, unknown>>): boolean {
+  return Array.isArray(raw.blockPalette) && Array.isArray(raw.frames) && raw.frames.some(frame => {
+    const structure = frame?.structure
+    return Array.isArray(structure?.cellGrid) && !Array.isArray(structure.blockPalette)
+  })
+}
+
 // ---------------------------------------------------------------------------
 // RuntimeFrame
 // ---------------------------------------------------------------------------
@@ -113,6 +121,7 @@ export class RuntimeDocument {
 
   /** 不认识的顶层 key 兜底（round-trip 无损） */
   private _extra: Record<string, unknown>
+  private readonly sharedFramePalette: boolean
 
   constructor(opts: {
     formatVersion?: string
@@ -128,6 +137,7 @@ export class RuntimeDocument {
     playback?: Record<string, unknown> | null
     multiblock?: MultiblockDeclaration | null
     extra?: Record<string, unknown>
+    sharedFramePalette?: boolean
   }) {
     this.formatVersion = opts.formatVersion ?? '2.0'
     this.id = opts.id ?? ''
@@ -144,6 +154,7 @@ export class RuntimeDocument {
     this.playback = opts.playback ?? undefined
     this.multiblock = opts.multiblock ?? null
     this._extra = { ...(opts.extra ?? {}) }
+    this.sharedFramePalette = opts.sharedFramePalette ?? false
   }
 
   /** 是否为「多方块为主」文档（形态枚举量判别，与「帧为主」互斥）。 */
@@ -212,10 +223,11 @@ export class RuntimeDocument {
     return this.frames[frameIndex]?.grid?.partsAt(pos) ?? null
   }
 
-  /** 序列化为 V2Plain JSON（兼容 render pipeline：展开首帧 structure 字段到顶层；多帧共享根级 blockPalette） */
-  serialize(): Record<string, unknown> {
+  /** 局部表写 V2Plain，共享根表写 World。内核投影时仅用原文判别表的位置，内容一律取当前网格。 */
+  serialize(options?: { paletteSource?: Readonly<Record<string, unknown>> | null }): Record<string, unknown> {
     const griddedFrames = this.frames.filter(f => !f.multiblock && f.grid != null)
-    const liftSharedPalette = !this.multiblock && griddedFrames.length > 1
+    const liftSharedPalette = !this.multiblock && griddedFrames.length > 1 &&
+      (options?.paletteSource ? usesSharedFramePalette(options.paletteSource) : this.sharedFramePalette)
 
     const sharedBlockPalette: Record<string, unknown>[] = [{ registryId: 'air', meta: AIR_PALETTE_INDEX }]
     const sharedPaletteIndex = new Map<string, number>()
@@ -226,7 +238,7 @@ export class RuntimeDocument {
       frame.index = f.index
       frame.label = f.label
       frame.durationMs = f.durationMs
-      if (f.grid) {
+      if (f.grid && !f.multiblock) {
         const { cellGrid, blockPalette, cellPartsGrid, partLists } = this._gridToV2(f.grid)
         if (liftSharedPalette) {
           const remap: number[] = new Array(blockPalette.length).fill(AIR_PALETTE_INDEX)
@@ -273,7 +285,11 @@ export class RuntimeDocument {
       labels: [...this.labels],
     }
     if (liftSharedPalette) {
-      // 多帧共享根级 blockPalette：避免保存时把同一份调色板（含大体积 NBT/几何）按帧复制 N 份导致正文暴涨。
+      // 旧工作台只有 World 解析器支持共享表。保留编辑器 meta，同时提供 World 的根级展示字段。
+      delete out.format_version
+      out.label = this.meta.name
+      out.author = this.meta.author
+      out.description = this.meta.description
       out.blockPalette = sharedBlockPalette
     }
     // 多方块文档：`_extra` 已带回 multiblock/multiblockCount/blockPalette（原样），
@@ -286,17 +302,9 @@ export class RuntimeDocument {
         out.blockPalette = this.multiblock.blockPalette
       }
     }
-    // 展开首帧 structure 到顶层，兼容 render pipeline（loadStructureData 直接读顶层字段）
-    if (rawFrames.length > 0) {
-      const st = rawFrames[0]!.structure as Record<string, unknown> | undefined
-      if (st) {
-        for (const key of Object.keys(st)) {
-          if (!(key in out)) {
-            out[key] = st[key]
-          }
-        }
-      }
-    }
+    // 首帧展开覆盖旧下标及局部表副本。World 帧内没有表，保留共享表；多方块不展开参考网格。
+    const firstStructure = rawFrames[0]?.structure
+    if (!this.multiblock && firstStructure) Object.assign(out, firstStructure)
     if (this.textureBlobs) out.textureBlobs = this.textureBlobs
     if (this.tooltipPalette) out.tooltipPalette = [...this.tooltipPalette]
     if (this.cellTooltipGrid) out.cellTooltipGrid = this.cellTooltipGrid.map(s => s ? s.map(r => r ? [...r] : []) : [])
@@ -497,6 +505,7 @@ export class RuntimeDocument {
       playback: this.playback ? { ...this.playback } : undefined,
       multiblock: this.multiblock ? (deepCopyPlain(this.multiblock) as MultiblockDeclaration) : null,
       extra: { ...this._extra },
+      sharedFramePalette: this.sharedFramePalette,
     })
   }
 
@@ -557,6 +566,12 @@ export class RuntimeDocument {
       const index = (f.index as number) ?? i
       const label = f.label as string | undefined
       const durationMs = f.durationMs as number | undefined
+      // 多方块的参考 structure 即使自带局部表也属于原帧声明，网格只在装配时生成。
+      if (multiblock) {
+        const declaration = frameDeclByIndex.get(index) ?? multiblock.frames[i] ?? null
+        frames.push(new RuntimeFrame(index, label, null, durationMs, declaration))
+        continue
+      }
       const st = f.structure as Record<string, unknown> | undefined
       const effectivePalette = Array.isArray(st?.blockPalette)
         ? (st!.blockPalette as Record<string, unknown>[])
@@ -571,9 +586,7 @@ export class RuntimeDocument {
           st.partLists as PartList[] | undefined,
         )
       }
-        // 多方块帧：解析期**不建 Grid**（装配产物由装配器按当前取值生成）
-      const frameMultiblock = multiblock ? (frameDeclByIndex.get(index) ?? multiblock.frames[i] ?? null) : null
-      frames.push(new RuntimeFrame(index, label, grid, durationMs, frameMultiblock))
+      frames.push(new RuntimeFrame(index, label, grid, durationMs))
     }
 
     return new RuntimeDocument({
@@ -590,6 +603,7 @@ export class RuntimeDocument {
       playback: raw.playback as Record<string, unknown> | undefined,
       multiblock,
       extra,
+      sharedFramePalette: !multiblock && usesSharedFramePalette(raw),
     })
   }
 
@@ -690,17 +704,8 @@ export class RuntimeDocument {
     cellPartsGrid?: number[][][],
     partLists?: PartList[],
   ): Grid {
-    // 构建 palette cache（key = palette index，保留原始映射避免同名不同态被覆盖）
+    // 根表可能是所有帧的并集。只在遍历网格时缓存本帧用到的槽位，保留原始下标。
     const paletteCache = new Map<string, PaletteEntryMeta>()
-    for (let i = 0; i < rawPalette.length; i++) {
-      const entry = rawPalette[i]!
-      const rid = entry.registryId as string
-      const colon = rid.indexOf(':')
-      const name = colon >= 0 ? rid.slice(colon + 1) : rid
-      if (name !== 'air' && name !== 'Air') {
-        paletteCache.set('#' + String(i), entry as unknown as PaletteEntryMeta)
-      }
-    }
 
     // 解析 air index (0)
     const depth = cellGrid.length
@@ -724,7 +729,9 @@ export class RuntimeDocument {
             const colon = rid.indexOf(':')
             const name = colon >= 0 ? rid.slice(colon + 1) : rid
             if (name !== 'air' && name !== 'Air') {
-              outRow[x] = { name, meta: (entry.meta as number) ?? 0, paletteIndex: palIdx }
+              const block = { name, meta: (entry.meta as number) ?? 0, paletteIndex: palIdx }
+              paletteCache.set(blockKey(block), entry as unknown as PaletteEntryMeta)
+              outRow[x] = block
             }
           }
         }
