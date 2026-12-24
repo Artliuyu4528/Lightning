@@ -5,10 +5,12 @@ export interface MwApiRequestResult {
   edit?: { result?: string; newrevid?: number; nochange?: boolean | '' }
   delete?: { title?: string }
   query?: {
+    normalized?: Array<{ from: string; to: string }>
     pages?: Record<
       string,
       {
         title?: string
+        pageid?: number
         missing?: boolean | ''
         invalid?: boolean | ''
         revisions?: Array<{

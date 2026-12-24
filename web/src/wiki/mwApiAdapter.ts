@@ -2,14 +2,17 @@
  * 灰机 Wiki `mw.Api` 唯一 TypeScript 入口；其它模块禁止直接引用 mw。
  */
 import {
+  assertUploadPageSizes,
   indexTitle,
   isMultipartIndex,
   mergeMultipartIndex,
+  MULTIPART,
   normalizeBase,
   PART,
   partTitlesFromIndex,
   planUpload,
   probeLegacyPartTitles,
+  type MultipartPartDoc,
   type UploadPlan,
 } from '@/util/wikiStructureData'
 import type { MwApi, MwApiRequestResult, MwGlobal } from './mwApiTypes'
@@ -69,13 +72,7 @@ function promisifyPost(
     api
       .postWithToken('csrf', params)
       .done(resolve)
-      .fail(err => {
-        if (err === 'articleexists') {
-          reject(new WikiApiError('目标页或分片已存在，请换名另存', err))
-          return
-        }
-        reject(new WikiApiError(String(err), typeof err === 'string' ? err : undefined))
-      })
+      .fail(err => reject(new WikiApiError(String(err), typeof err === 'string' ? err : undefined)))
   })
 }
 
@@ -147,8 +144,29 @@ function validRevision(id: unknown): id is number {
 }
 
 /** MediaWiki formatversion=1 用空串 `""` 表示 missing，formatversion=2 用 `true`。 */
-function isMissingPage(page: { missing?: boolean | '' } | undefined): boolean {
-  return page != null && 'missing' in page && page.missing !== false
+function isMissingPage(page: { missing?: boolean | ''; pageid?: number; revisions?: unknown } | undefined): boolean {
+  if (page?.missing !== '' && page?.missing !== true) return false
+  if ((page.pageid ?? 0) > 0 || page.revisions != null) {
+    throw new WikiApiError('页面存在性信息矛盾，无法确认目标页面')
+  }
+  return true
+}
+
+/** query.pages 以页 ID 为键、顺序不定。按站点规范化后的标题逐一核对，漏页不能当作 missing。 */
+function pagesForTitles(data: MwApiRequestResult, titles: string[]) {
+  if (data.error) throw new WikiApiError(data.error.info ?? '页面查询失败', data.error.code)
+  const key = (title: string) => title.replace(/[ _]+/g, ' ').trim()
+  const normalized = new Map(data.query?.normalized?.map(({ from, to }) => [key(from), key(to)]))
+  const pages = Object.values(data.query?.pages ?? {})
+  if (pages.length !== titles.length) throw new WikiApiError('无法确认全部目标页面')
+  const byTitle = new Map(pages.map(page => [key(page?.title ?? ''), page]))
+  return titles.map(title => {
+    const name = normalized.get(key(title)) ?? key(title)
+    const page = byTitle.get(name)
+    if (!name || !page || 'invalid' in page) throw new WikiApiError('无法确认目标页面')
+    byTitle.delete(name)
+    return page
+  })
 }
 
 export async function fetchPageJson(api: MwApi, title: string): Promise<{
@@ -163,10 +181,7 @@ export async function fetchPageJson(api: MwApi, title: string): Promise<{
     rvslots: 'main',
     format: 'json',
   })
-  if (data.error) throw new WikiApiError(data.error.info ?? '页面查询失败', data.error.code)
-  const pages = Object.values(data.query?.pages ?? {})
-  const page = pages[0]
-  if (pages.length !== 1 || !page || 'invalid' in page) throw new WikiApiError('无法确认目标页面')
+  const [page] = pagesForTitles(data, [title])
   if (isMissingPage(page)) return { doc: null, revisionId: null }
   const rev = page.revisions?.[0]
   const content = rev?.slots?.main?.['*']
@@ -234,22 +249,22 @@ export async function loadStructureData(
       rvslots: 'main',
       format: 'json',
     })
-    const pages = data.query?.pages ?? {}
-    const parts: Array<{ part: number; payload?: string }> = []
-    for (const id of Object.keys(pages)) {
-      const p = pages[id]
-      if (isMissingPage(p)) continue
-      const rev = p.revisions?.[0]
-      const content = rev?.slots?.main?.['*']
+    const parts: MultipartPartDoc[] = []
+    for (const [i, page] of pagesForTitles(data, partTitles).entries()) {
+      if (isMissingPage(page)) continue
+      const content = page.revisions?.[0]?.slots?.main?.['*']
       if (!content) continue
+      let partDoc: MultipartPartDoc
       try {
-        const partDoc = JSON.parse(content) as { part: number; payload?: string }
-        parts.push(partDoc)
+        partDoc = JSON.parse(content)
       } catch {
         throw new WikiApiError('分片 JSON 解析失败')
       }
+      if (partDoc?.part !== i + 1) throw new WikiApiError('分片编号与页面不符')
+      parts.push(partDoc)
     }
-    const raw = mergeMultipartIndex(indexDoc, parts)
+    const index = indexDoc as Record<string, unknown>
+    const raw = mergeMultipartIndex({ ...index, base: index.base || base }, parts)
     return { raw, locator, revisionId, base }
   }
   return { raw: indexDoc, locator, revisionId, base }
@@ -306,6 +321,13 @@ export async function searchStructureDataPages(
   return hits
 }
 
+function pageExistsError(title: string): WikiApiError {
+  return new WikiApiError(
+    `目标页「${title}」已存在，可能是上次上传中断后留下的分片。同名重试不会覆盖已有页面，请换一个未使用的名称另存。`,
+    'articleexists',
+  )
+}
+
 async function editPage(
   api: MwApi,
   title: string,
@@ -326,10 +348,16 @@ async function editPage(
   } else {
     params.createonly = 1
   }
-  const data = await promisifyPost(api, params)
-  if (data.error) {
-    const code = data.error.code ?? ''
-    throw new WikiApiError(data.error.info ?? code, code)
+  let data: MwApiRequestResult
+  try {
+    data = await promisifyPost(api, params)
+    if (data.error) throw new WikiApiError(data.error.info ?? data.error.code ?? '编辑失败', data.error.code)
+  } catch (error) {
+    // mw.Api 可通过 fail 或响应中的 error 报告同一次 createonly 冲突。
+    if (error instanceof WikiApiError && error.code === 'articleexists') {
+      throw pageExistsError(title)
+    }
+    throw error
   }
   if (data.edit?.result === 'Success') {
     if (validRevision(data.edit.newrevid)) return data.edit.newrevid
@@ -345,16 +373,15 @@ export interface ApplyUploadOptions {
   onProgress?: (msg: string) => void
 }
 
-/** 新分片只允许创建，最后才发布索引。写入流程不删除任何旧分片。 */
-export async function applyUploadPlan(
+/** 预检和写入共用目标检查。写入前仍须重新确认索引与全部计划分片。 */
+export async function checkUploadTarget(
   api: MwApi,
   plan: UploadPlan,
-  options: ApplyUploadOptions = {},
-): Promise<{ lastRevisionId: number | null }> {
-  const summary = options.summary ?? WIKI_DEFAULT_EDIT_SUMMARY
+  expected?: number | null,
+): Promise<void> {
+  assertUploadPageSizes(plan)
   const base = plan.base
   const { doc: existingIndex, revisionId } = await fetchPageJson(api, indexTitle(base))
-  const expected = options.baserevid
   if (expected != null) {
     if (!validRevision(expected) || expected !== revisionId) {
       throw new WikiApiError('页面已变化，请重新加载', 'editconflict')
@@ -366,15 +393,34 @@ export async function applyUploadPlan(
   if (existingFormat === PART) {
     throw new WikiApiError('此名称对应已有结构的分片，请换一个结构名称。')
   }
-  if (existingFormat === 'Envelope/multipart') {
+  if (existingFormat === MULTIPART) {
     if (!partTitlesFromIndex(existingIndex, base)?.length) {
       throw new WikiApiError('旧分片索引无效，已取消覆盖')
     }
     // 新旧索引共用固定分片标题，逐片覆盖会破坏尚在使用的旧页。
     if (plan.mode === 'multipart') {
-      throw new WikiApiError('原分片仍在使用，请将分片文档另存为新名称')
+      throw new WikiApiError('原分片仍在使用，不能用同名分片覆盖。请在“文件”菜单选择“另存为 Wiki 结构…”，换一个未使用的名称。')
     }
   }
+  // 只查询本次将创建的分片是否存在，不下载正文。并发创建仍由逐页 createonly 拦截。
+  const titles = plan.pages.slice(1).map(page => page.title)
+  if (titles.length) {
+    const data = await promisifyGet(api, { action: 'query', titles: titles.join('|'), format: 'json' })
+    const pages = pagesForTitles(data, titles)
+    const occupied = pages.findIndex(page => !isMissingPage(page))
+    if (occupied !== -1) throw pageExistsError(titles[occupied]!)
+  }
+}
+
+/** 新分片只允许创建，最后才发布索引。写入流程不删除任何旧分片。 */
+export async function applyUploadPlan(
+  api: MwApi,
+  plan: UploadPlan,
+  options: ApplyUploadOptions = {},
+): Promise<{ lastRevisionId: number | null }> {
+  const summary = options.summary ?? WIKI_DEFAULT_EDIT_SUMMARY
+  const expected = options.baserevid
+  await checkUploadTarget(api, plan, expected)
   for (let i = 1; i < plan.pages.length; i++) {
     const part = plan.pages[i]!
     options.onProgress?.('保存分片 ' + i + '/' + plan.partCount)
@@ -390,6 +436,8 @@ export function previewUploadPlan(base: string, envelopeDoc: unknown): UploadPla
   return planUpload(base, envelopeDoc)
 }
 
-export function isEditConflictError(err: unknown): boolean {
-  return err instanceof WikiApiError && (err.code === 'editconflict' || /editconflict/i.test(err.message))
+export function isEditConflictError(err: unknown, allowMessageFallback = true): boolean {
+  return err instanceof WikiApiError && (err.code
+    ? err.code === 'editconflict'
+    : allowMessageFallback && /editconflict/i.test(err.message))
 }
