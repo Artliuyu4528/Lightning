@@ -329,8 +329,15 @@ public class TessellatorCaptureStateWindowTest {
                         workerObserved[1] = TessellatorCaptureState.isModelViewTransformArmed();
                         workerObserved[2] = TessellatorCaptureState.isLegacyPerCellCapture();
                         workerObserved[3] = TessellatorCaptureState.isDynamicExtensionVertexRecording();
-                        // 模拟 Angelica Celeritas 后台区块构建线程写入顶点，不应污染主线程捕获窗口
+                        // 模拟 Angelica Celeritas 后台区块构建线程写入顶点与误调生命周期方法，均不得影响主线程窗口
                         recordOneQuad(99.0, 99.0, 99.0);
+                        TessellatorCaptureState.endDynamicExtensionVertexPhase();
+                        float[] badMv = new float[16];
+                        badMv[0] = 999.0F;
+                        TessellatorCaptureState.armDynamicPassModelViewBaselineInverse(badMv);
+                        TessellatorCaptureState.armWindowModelViewBaselineInverse(badMv);
+                        assertEquals(-1, TessellatorCaptureState.endWindow());
+                        TessellatorCaptureState.endBlock(new CapturedBlockInstance());
                     } catch (Throwable t) {
                         workerError[0] = t;
                     }
@@ -344,6 +351,9 @@ public class TessellatorCaptureStateWindowTest {
             assertFalse("非归属线程 isModelViewTransformArmed 必须为 false（防无 GL 上下文调用 glGetFloat）", workerObserved[1]);
             assertFalse("非归属线程 isLegacyPerCellCapture 必须为 false", workerObserved[2]);
             assertFalse("非归属线程 isDynamicExtensionVertexRecording 必须为 false", workerObserved[3]);
+            assertTrue("非归属线程不得关闭主线程捕获窗口", TessellatorCaptureState.isRecording());
+            assertTrue("非归属线程不得结束主线程动态扩展相位", TessellatorCaptureState.isDynamicExtensionVertexRecording());
+            assertFalse("非归属线程不得覆盖主线程 MODELVIEW 基线", TessellatorCaptureState.hasActiveModelViewBaseline());
 
             // 主线程写入 1 个合法四边形
             recordOneQuad(10.0, 20.0, 30.0);

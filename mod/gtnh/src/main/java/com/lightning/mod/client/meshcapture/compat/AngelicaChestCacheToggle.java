@@ -34,11 +34,13 @@ public final class AngelicaChestCacheToggle {
     public static final String TARGET_FIELD = "enableTESRChestCache";
 
     /**
-     * Angelica 2.2+ 新增的同族 TESR 网格缓存 / provider 分发开关：窗口内若存在则一并临时关闭并在 finally 还原，
-     * 防止罐子、信标等 TESR 在新版本 Angelica 上绕过 Java/Tessellator 路径。
+     * Angelica 2.2+ 中在运行期动态读取的同族 TESR 开关：窗口内若存在则一并临时关闭并在 finally 还原。
+     * <p>
+     * 注意：{@code enableTESRJarCache} / {@code enableTESRBeaconCache} / {@code enableTESRSignCache} /
+     * {@code enableTESRSkullCache} 在 Angelica 2.2.16 与 2.2.53 中仅参与启动期 Mixin 注入选择，运行期修改布尔字段
+     * 不会撤掉已安装的渲染重定向（例如装液神秘时代罐子的缓存重放），需单独在缓存重放入口接入捕获，故不在此处做无效拨动。
      */
-    static final String[] ADDITIONAL_TARGET_FIELDS = { "enableTESRJarCache", "enableTESRBeaconCache",
-        "enableTESRSignCache", "enableTESRSkullCache", "enableTESRProviderDispatch" };
+    static final String[] ADDITIONAL_TARGET_FIELDS = { "enableTESRProviderDispatch" };
 
     private static volatile Field field;
 

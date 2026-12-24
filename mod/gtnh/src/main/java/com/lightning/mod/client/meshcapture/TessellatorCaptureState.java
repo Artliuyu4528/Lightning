@@ -195,7 +195,7 @@ public final class TessellatorCaptureState {
         // 监视器可重入（同线程）：此处持锁只为「读通道 + 关窗」原子，endWindowAndDrain 内部再取一次不构成死锁
         synchronized (CAPTURE) {
             Frame f = CAPTURE;
-            if (!f.active || f.channel != CaptureChannel.TESR) {
+            if (!isOwnedByCurrentThread(f) || f.channel != CaptureChannel.TESR) {
                 return endWindowInternal(null);
             }
             int attrX = f.attrX;
@@ -268,7 +268,7 @@ public final class TessellatorCaptureState {
     private static int endWindowInternal(List<CapturedQuad> drainTo) {
         synchronized (CAPTURE) {
             Frame f = CAPTURE;
-            if (!f.active || f.channel == null || f.channel == CaptureChannel.LEGACY_PER_CELL) {
+            if (!isOwnedByCurrentThread(f) || f.channel == null || f.channel == CaptureChannel.LEGACY_PER_CELL) {
                 return -1;
             }
             flushPartialQuad(f);
@@ -298,7 +298,7 @@ public final class TessellatorCaptureState {
      */
     public static void armWindowModelViewBaselineInverse(float[] inverseColumnMajor16) {
         synchronized (CAPTURE) {
-            if (CAPTURE.active && inverseColumnMajor16 != null && inverseColumnMajor16.length >= 16) {
+            if (isOwnedByCurrentThread(CAPTURE) && inverseColumnMajor16 != null && inverseColumnMajor16.length >= 16) {
                 System.arraycopy(inverseColumnMajor16, 0, CAPTURE.windowMvBaselineInverse, 0, 16);
                 CAPTURE.windowMvBaselineValid = true;
             }
@@ -445,7 +445,7 @@ public final class TessellatorCaptureState {
      */
     public static void beginDynamicExtensionVertexPhase() {
         synchronized (CAPTURE) {
-            if (CAPTURE.active) {
+            if (isOwnedByCurrentThread(CAPTURE)) {
                 CAPTURE.dynamicExtensionVertexRecording = true;
             }
         }
@@ -453,6 +453,9 @@ public final class TessellatorCaptureState {
 
     public static void endDynamicExtensionVertexPhase() {
         synchronized (CAPTURE) {
+            if (!isOwnedByCurrentThread(CAPTURE)) {
+                return;
+            }
             CAPTURE.dynamicExtensionVertexRecording = false;
             CAPTURE.dynamicExtensionInverseMvAtRenderStartValid = false;
         }
@@ -470,7 +473,7 @@ public final class TessellatorCaptureState {
      */
     public static void armDynamicPassModelViewBaselineInverse(float[] inverseColumnMajor16) {
         synchronized (CAPTURE) {
-            if (CAPTURE.active && inverseColumnMajor16 != null && inverseColumnMajor16.length >= 16) {
+            if (isOwnedByCurrentThread(CAPTURE) && inverseColumnMajor16 != null && inverseColumnMajor16.length >= 16) {
                 System.arraycopy(inverseColumnMajor16, 0, CAPTURE.dynamicExtensionInverseMvAtRenderStart, 0, 16);
                 CAPTURE.dynamicExtensionInverseMvAtRenderStartValid = true;
             }
@@ -560,6 +563,9 @@ public final class TessellatorCaptureState {
     public static void endBlock(CapturedBlockInstance target) {
         synchronized (CAPTURE) {
             Frame f = CAPTURE;
+            if (!isOwnedByCurrentThread(f)) {
+                return;
+            }
             flushPartialQuad(f);
             BlockCaptureFinishRegistry.runAll(
                 new BlockCaptureFinishContext(

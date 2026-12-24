@@ -115,10 +115,10 @@ public class AngelicaChestCacheToggleTest {
     }
 
     @Test
-    public void runWithCacheDisabledAlsoTogglesAndRestoresSiblingAngelica22Fields() throws Exception {
+    public void runWithCacheDisabledTogglesRuntimeProviderDispatchAndSkipsStartupOnlyFlags() throws Exception {
         FakeAngelica22Config.enableTESRChestCache = true;
         FakeAngelica22Config.enableTESRJarCache = true;
-        FakeAngelica22Config.enableTESRBeaconCache = false;
+        FakeAngelica22Config.enableTESRBeaconCache = true;
         FakeAngelica22Config.enableTESRProviderDispatch = true;
         AngelicaChestCacheToggle.setFieldForTesting(FakeAngelica22Config.class.getField("enableTESRChestCache"));
 
@@ -128,9 +128,9 @@ public class AngelicaChestCacheToggleTest {
                 @Override
                 public void run() {
                     assertFalse("主箱子开关窗口内应关闭", FakeAngelica22Config.enableTESRChestCache);
-                    assertFalse("罐子开关窗口内应关闭", FakeAngelica22Config.enableTESRJarCache);
-                    assertFalse("原本关闭的信标开关应保持关闭", FakeAngelica22Config.enableTESRBeaconCache);
-                    assertFalse("provider 分发开关窗口内应关闭", FakeAngelica22Config.enableTESRProviderDispatch);
+                    assertFalse("运行期读取的 provider 分发开关窗口内应关闭", FakeAngelica22Config.enableTESRProviderDispatch);
+                    assertTrue("仅启动期生效的罐子开关不应做无效拨动", FakeAngelica22Config.enableTESRJarCache);
+                    assertTrue("仅启动期生效的信标开关不应做无效拨动", FakeAngelica22Config.enableTESRBeaconCache);
                     throw new IllegalStateException("boom");
                 }
             });
@@ -140,9 +140,9 @@ public class AngelicaChestCacheToggleTest {
         }
 
         assertTrue("主箱子开关应在 finally 还原", FakeAngelica22Config.enableTESRChestCache);
-        assertTrue("罐子开关应在 finally 还原", FakeAngelica22Config.enableTESRJarCache);
-        assertFalse("原本关闭的信标开关不得被误开启", FakeAngelica22Config.enableTESRBeaconCache);
         assertTrue("provider 分发开关应在 finally 还原", FakeAngelica22Config.enableTESRProviderDispatch);
+        assertTrue(FakeAngelica22Config.enableTESRJarCache);
+        assertTrue(FakeAngelica22Config.enableTESRBeaconCache);
     }
 
     /** 字段替身：公有静态 boolean，和真实开关的签名一致。 */
@@ -160,7 +160,7 @@ public class AngelicaChestCacheToggleTest {
 
         public static boolean enableTESRJarCache = true;
 
-        public static boolean enableTESRBeaconCache = false;
+        public static boolean enableTESRBeaconCache = true;
 
         public static boolean enableTESRProviderDispatch = true;
     }
