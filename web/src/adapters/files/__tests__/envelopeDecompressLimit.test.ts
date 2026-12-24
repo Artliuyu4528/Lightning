@@ -7,6 +7,7 @@ import {
   PLAIN_BASE64_PAYLOAD_ENCODING,
   decodeEnvelope,
   decodeEnvelopePayload,
+  encodeEnvelope,
 } from '@/adapters/files/envelopeCodec'
 
 function bytesToBase64(bytes: Uint8Array): string {
@@ -107,6 +108,43 @@ describe('Envelope 解压字节上限防护', () => {
     expect(res.ok).toBe(false)
     if (!res.ok) {
       expect(res.error.params.reason).toBe('envelopePayloadNotGzip')
+    }
+  })
+
+  it('编码与解码边界对称：上限前一字节、刚好到上限通过，超一字节拒绝', () => {
+    const plain = { id: 'edge', data: 'X'.repeat(500) }
+    const bodyBytes = new TextEncoder().encode(JSON.stringify({ data: plain.data })).byteLength
+
+    // 刚好到上限 & 上限 +1：编码与解码均通过
+    for (const limit of [bodyBytes + 1, bodyBytes]) {
+      const encoded = encodeEnvelope({ plain }, { maxDecompressedBytes: limit })
+      expect(encoded.ok).toBe(true)
+      if (encoded.ok) {
+        const decoded = decodeEnvelope(encoded.value, { maxDecompressedBytes: limit })
+        expect(decoded.ok).toBe(true)
+        if (decoded.ok) {
+          expect(decoded.value.inner.data).toBe(plain.data)
+        }
+      }
+    }
+
+    // 超出上限 1 字节：编码端在压缩前即拒绝，解码端同样拒绝
+    const overEncode = encodeEnvelope({ plain }, { maxDecompressedBytes: bodyBytes - 1 })
+    expect(overEncode.ok).toBe(false)
+    if (!overEncode.ok) {
+      expect(overEncode.error.params.reason).toBe('envelopePayloadTooLarge')
+      expect(overEncode.error.params.maxBytes).toBe(bodyBytes - 1)
+      expect(overEncode.error.params.actualBytes).toBe(bodyBytes)
+    }
+
+    const encodedUnbounded = encodeEnvelope({ plain })
+    expect(encodedUnbounded.ok).toBe(true)
+    if (encodedUnbounded.ok) {
+      const overDecode = decodeEnvelope(encodedUnbounded.value, { maxDecompressedBytes: bodyBytes - 1 })
+      expect(overDecode.ok).toBe(false)
+      if (!overDecode.ok) {
+        expect(overDecode.error.params.reason).toBe('envelopePayloadTooLarge')
+      }
     }
   })
 })

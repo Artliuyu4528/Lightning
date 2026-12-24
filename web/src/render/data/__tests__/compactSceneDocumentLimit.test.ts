@@ -49,4 +49,30 @@ describe('compactSceneDocument 流式解压字节上限防护', () => {
     )
     expect(decoded.geometryPhase).toBe('baked')
   })
+
+  it('精确字节边界：上限前一字节与刚好到上限通过，超一字节拒绝', async () => {
+    const json = JSON.stringify({ geometryPhase: 'baked', pad: 'K'.repeat(300) })
+    const utf8 = new TextEncoder().encode(json)
+    const exactBytes = utf8.byteLength
+    const b64 = bytesToBase64(pako.gzip(utf8))
+
+    const okPlus1 = await decodeEnvelopePayload(
+      { payloadEncoding: COMPACT_PAYLOAD_ENCODING, meta: { id: 'e1' }, payload: b64 },
+      { maxDecompressedBytes: exactBytes + 1 },
+    )
+    expect(okPlus1.pad).toBe('K'.repeat(300))
+
+    const okExact = await decodeEnvelopePayload(
+      { payloadEncoding: COMPACT_PAYLOAD_ENCODING, meta: { id: 'e2' }, payload: b64 },
+      { maxDecompressedBytes: exactBytes },
+    )
+    expect(okExact.pad).toBe('K'.repeat(300))
+
+    await expect(
+      decodeEnvelopePayload(
+        { payloadEncoding: COMPACT_PAYLOAD_ENCODING, meta: { id: 'e3' }, payload: b64 },
+        { maxDecompressedBytes: exactBytes - 1 },
+      ),
+    ).rejects.toThrow(/超过上限/)
+  })
 })

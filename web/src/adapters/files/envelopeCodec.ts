@@ -401,8 +401,12 @@ export function encodeEnvelope(input: EncodeEnvelopeInput, options: EnvelopeCode
   }
   for (const k of keys) delete body[k]
 
+  const maxBytes = options.maxDecompressedBytes ?? MAX_ENVELOPE_DECOMPRESSED_BYTES
   const json = JSON.stringify(body)
   const utf8 = new TextEncoder().encode(json)
+  if (utf8.byteLength > maxBytes) {
+    return err(invalidValue({ reason: 'envelopePayloadTooLarge', maxBytes, actualBytes: utf8.byteLength }))
+  }
   let payload: string
   if (encoding === COMPACT_PAYLOAD_ENCODING) {
     payload = bytesToBase64(gzip(utf8))

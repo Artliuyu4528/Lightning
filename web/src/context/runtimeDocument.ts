@@ -212,8 +212,14 @@ export class RuntimeDocument {
     return this.frames[frameIndex]?.grid?.partsAt(pos) ?? null
   }
 
-  /** 序列化为 V2Plain JSON（兼容 render pipeline：展开首帧 structure 字段到顶层） */
+  /** 序列化为 V2Plain JSON（兼容 render pipeline：展开首帧 structure 字段到顶层；多帧共享根级 blockPalette） */
   serialize(): Record<string, unknown> {
+    const griddedFrames = this.frames.filter(f => !f.multiblock && f.grid != null)
+    const liftSharedPalette = !this.multiblock && griddedFrames.length > 1
+
+    const sharedBlockPalette: Record<string, unknown>[] = [{ registryId: 'air', meta: AIR_PALETTE_INDEX }]
+    const sharedPaletteIndex = new Map<string, number>()
+
     const rawFrames = this.frames.map(f => {
       // 多方块帧：以原样帧对象为底（variant/runstate/stepIndex/rules/参考 cellGrid 全部保留）
       const frame: Record<string, unknown> = f.multiblock ? { ...f.multiblock.raw } : {}
@@ -222,12 +228,36 @@ export class RuntimeDocument {
       frame.durationMs = f.durationMs
       if (f.grid) {
         const { cellGrid, blockPalette, cellPartsGrid, partLists } = this._gridToV2(f.grid)
-        frame.structure = {
-          geometryPhase: 'baked' as const,
-          cellGrid,
-          blockPalette,
-          // 契约 §2：仅当确有部件数据时才写出（缺省 ⇒ 与无部件行为完全一致）
-          ...(cellPartsGrid ? { cellPartsGrid, partLists } : {}),
+        if (liftSharedPalette) {
+          const remap: number[] = new Array(blockPalette.length).fill(AIR_PALETTE_INDEX)
+          for (let i = 1; i < blockPalette.length; i++) {
+            const entry = blockPalette[i]!
+            const key = JSON.stringify(entry)
+            let globalIdx = sharedPaletteIndex.get(key)
+            if (globalIdx === undefined) {
+              globalIdx = sharedBlockPalette.length
+              sharedPaletteIndex.set(key, globalIdx)
+              sharedBlockPalette.push(entry)
+            }
+            remap[i] = globalIdx
+          }
+          const remappedGrid = cellGrid.map(slice =>
+            slice.map(row => row.map(idx => remap[idx] ?? AIR_PALETTE_INDEX)),
+          )
+          frame.structure = {
+            geometryPhase: 'baked' as const,
+            cellGrid: remappedGrid,
+            // 契约 §2：仅当确有部件数据时才写出（缺省 ⇒ 与无部件行为完全一致）
+            ...(cellPartsGrid ? { cellPartsGrid, partLists } : {}),
+          }
+        } else {
+          frame.structure = {
+            geometryPhase: 'baked' as const,
+            cellGrid,
+            blockPalette,
+            // 契约 §2：仅当确有部件数据时才写出（缺省 ⇒ 与无部件行为完全一致）
+            ...(cellPartsGrid ? { cellPartsGrid, partLists } : {}),
+          }
         }
       }
       return frame
@@ -241,6 +271,10 @@ export class RuntimeDocument {
       frames: rawFrames,
       annotations: [...this.annotations],
       labels: [...this.labels],
+    }
+    if (liftSharedPalette) {
+      // 多帧共享根级 blockPalette：避免保存时把同一份调色板（含大体积 NBT/几何）按帧复制 N 份导致正文暴涨。
+      out.blockPalette = sharedBlockPalette
     }
     // 多方块文档：`_extra` 已带回 multiblock/multiblockCount/blockPalette（原样），
     // 此处只补「构造期未经过反序列化」时缺失的节点，使形态自描述（documentShape 判别可复原）。
@@ -512,6 +546,9 @@ export class RuntimeDocument {
     const frameDeclByIndex = new Map<number, MultiblockFrameDecl>()
     for (const fd of multiblock?.frames ?? []) frameDeclByIndex.set(fd.index, fd)
 
+    const rootBlockPalette = Array.isArray(raw.blockPalette)
+      ? (raw.blockPalette as Record<string, unknown>[])
+      : null
     const frames: RuntimeFrame[] = []
     for (let i = 0; i < framesRaw.length; i++) {
       const f = framesRaw[i] as Record<string, unknown> | undefined
@@ -520,11 +557,14 @@ export class RuntimeDocument {
       const label = f.label as string | undefined
       const durationMs = f.durationMs as number | undefined
       const st = f.structure as Record<string, unknown> | undefined
+      const effectivePalette = Array.isArray(st?.blockPalette)
+        ? (st!.blockPalette as Record<string, unknown>[])
+        : rootBlockPalette
       let grid: Grid | null = null
-      if (st?.cellGrid && Array.isArray(st.cellGrid) && st.blockPalette && Array.isArray(st.blockPalette)) {
+      if (st?.cellGrid && Array.isArray(st.cellGrid) && effectivePalette) {
         grid = RuntimeDocument._fromV2CellGrid(
           st.cellGrid as number[][][],
-          st.blockPalette as Record<string, unknown>[],
+          effectivePalette,
           // 契约 §2：cellPartsGrid/partLists 可选；缺省 ⇒ 无部件（行为与旧文件一致）
           st.cellPartsGrid as number[][][] | undefined,
           st.partLists as PartList[] | undefined,
