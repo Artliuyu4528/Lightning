@@ -113,11 +113,12 @@ export function planUpload(base: string, doc: unknown): UploadPlan {
   if (!b) {
     throw new Error('请填写结构名称（英文/数字，对应 Data:Structures/名称.json）')
   }
-  if (!doc || typeof doc !== 'object') {
+  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) {
     throw new Error('不是有效的 JSON 对象')
   }
-  if (isMultipartIndex(doc)) {
-    throw new Error('请勿上传分片索引页；请上传完整导出的 JSON 文件')
+  const fmt = (doc as Record<string, unknown>).documentFormat
+  if (fmt === PART || fmt === MULTIPART) {
+    throw new Error('请上传完整场景文件，不要单独上传索引或分片。')
   }
   if (isEnvelopeDoc(doc)) {
     const env = doc as Record<string, unknown>

@@ -88,6 +88,38 @@ describe('Wiki 索引发布顺序', () => {
     }
   })
 
+  it('禁止单独上传分片文件、上传无效分片索引、或覆盖已有结构的分片页', async () => {
+    expect(() =>
+      previewUploadPlan('Layer_A', {
+        documentFormat: 'Envelope/part',
+        part: 1,
+        partCount: 2,
+        base: 'Layer_A',
+        payload: 'e30=',
+      }),
+    ).toThrow('完整场景文件')
+
+    for (const badCount of [undefined, null, 0, -1, 1.5, '2', 33]) {
+      expect(() =>
+        previewUploadPlan('Layer_A', {
+          documentFormat: 'Envelope/multipart',
+          partCount: badCount,
+          base: 'Layer_A',
+        }),
+      ).toThrow('完整场景文件')
+    }
+
+    const partTarget = wiki({
+      documentFormat: 'Envelope/part',
+      part: 1,
+      partCount: 2,
+      base: 'Other',
+      payload: 'e30=',
+    })
+    await expect(applyUploadPlan(partTarget.api, single, { baserevid: 12 })).rejects.toThrow('分片')
+    expect(partTarget.writes).toHaveLength(0)
+  })
+
   it('旧基准、缺少当前修订及无基准另存到已存在页均不得写入', async () => {
     for (const revision of [null, 11, 12]) {
       const { api, writes } = wiki({ id: 'old' }, revision)

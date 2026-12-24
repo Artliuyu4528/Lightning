@@ -65,7 +65,14 @@
   }
 
   function isMultipartIndex(doc) {
-    return !!(doc && doc.documentFormat === MULTIPART && doc.partCount > 0)
+    return !!(
+      doc &&
+      doc.documentFormat === MULTIPART &&
+      typeof doc.partCount === 'number' &&
+      isFinite(doc.partCount) &&
+      Math.floor(doc.partCount) === doc.partCount &&
+      doc.partCount > 0
+    )
   }
 
   function jsonPageBytes(obj) {
@@ -190,11 +197,11 @@
     if (!b) {
       throw new Error('请填写结构名称（英文/数字，对应 Data:Structures/名称.json）')
     }
-    if (!doc || typeof doc !== 'object') {
+    if (!doc || typeof doc !== 'object' || Object.prototype.toString.call(doc) === '[object Array]') {
       throw new Error('不是有效的 JSON 对象')
     }
-    if (isMultipartIndex(doc)) {
-      throw new Error('请勿上传分片索引页；请上传完整导出的 JSON 文件')
+    if (doc.documentFormat === PART || doc.documentFormat === MULTIPART) {
+      throw new Error('请上传完整场景文件，不要单独上传索引或分片。')
     }
     var plan
     if (isEnvelopeDoc(doc)) {

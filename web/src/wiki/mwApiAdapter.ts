@@ -6,6 +6,7 @@ import {
   isMultipartIndex,
   mergeMultipartIndex,
   normalizeBase,
+  PART,
   partTitlesFromIndex,
   planUpload,
   probeLegacyPartTitles,
@@ -361,7 +362,11 @@ export async function applyUploadPlan(
   } else if (existingIndex != null) {
     throw new WikiApiError('目标已存在，请换名另存或打开原页面后编辑', 'articleexists')
   }
-  if ((existingIndex as Record<string, unknown> | null)?.documentFormat === 'Envelope/multipart') {
+  const existingFormat = (existingIndex as Record<string, unknown> | null)?.documentFormat
+  if (existingFormat === PART) {
+    throw new WikiApiError('此名称对应已有结构的分片，请换一个结构名称。')
+  }
+  if (existingFormat === 'Envelope/multipart') {
     if (!partTitlesFromIndex(existingIndex, base)?.length) {
       throw new WikiApiError('旧分片索引无效，已取消覆盖')
     }

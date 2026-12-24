@@ -1,6 +1,9 @@
 /**
- * Wiki 结构数据上传（ES5）：选 JSON → 自动分片 → mw.Api 写入 Data:Structures。
+ * Wiki 结构数据上传简化参考脚本（ES5）：选 JSON → 自动分片 → mw.Api 写入 Data:Structures。
  * 依赖：structureDataMultipart.js（WSRStructureData）、jQuery、mw.Api。
+ *
+ * 注意：本文件为仓库内精简版，不包含线上 `零件:StructureRenderUpload.js` 的覆盖二次确认面板与
+ * 封面取景台功能，请勿直接用本文件覆盖线上零件页。
  */
 /* global $, mw, document, window, WSRStructureData */
 ;(function () {
@@ -42,13 +45,27 @@
   }
 
   function conflictError() {
-    var err = new Error('页面已变化，请重新加载')
+    var err = new Error('目标页面已变动，请重新检查后再确认上传。')
     err.code = 'editconflict'
     return err
   }
 
+  // 兼容 mw.Api 的失败回调和返回 error 字段的响应。
+  function requestError(code, data, fallback) {
+    var err = data && data.error
+    var reason = (typeof code === 'string' && code) || (err && err.code)
+    if (reason === 'editconflict' || reason === 'pagedeleted' || reason === 'articleexists') {
+      return conflictError()
+    }
+    var info = (err && err.info) || (code && code.message) || reason
+    return new Error(info ? fallback + '（' + info + '）' : fallback)
+  }
+
   function fetchIndexDoc(api, base, onOk, onErr) {
     var title = SD.indexTitle(base)
+    var failed = function (code, data) {
+      onErr(requestError(code, data, '无法读取 ' + title))
+    }
     api
       .get({
         action: 'query',
@@ -59,19 +76,19 @@
         format: 'json'
       })
       .done(function (data) {
-        if (data && data.error) {
-          onErr(new Error(data.error.info || data.error.code || '页面查询失败'))
+        if (!data || data.error) {
+          failed(null, data)
           return
         }
-        var pages = data && data.query && data.query.pages
+        var pages = data.query && data.query.pages
         if (!pages) {
-          onErr(new Error('无法确认目标页面'))
+          failed(null, data)
           return
         }
         var keys = Object.keys(pages)
         var page = keys.length === 1 ? pages[keys[0]] : null
-        if (!page || 'invalid' in page) {
-          onErr(new Error('无法确认目标页面'))
+        if (!page || typeof page !== 'object' || 'invalid' in page) {
+          failed(null, data)
           return
         }
         if (isMissingPage(page)) {
@@ -79,59 +96,66 @@
           return
         }
         var rev = page.revisions && page.revisions[0]
-        var content = rev && rev.slots && rev.slots.main && rev.slots.main['*']
+        if (!rev || !validRevision(rev.revid)) {
+          onErr(new Error('无法确认 ' + title + ' 的当前修订，已取消覆盖。'))
+          return
+        }
+        var slot = rev.slots && rev.slots.main
+        var content = slot && (slot['*'] || slot.content)
         if (!content) {
-          onErr(new Error('无法读取目标页面正文'))
+          onErr(new Error('无法读取 ' + title + ' 的原始结构，已取消覆盖。'))
           return
         }
         var doc
         try {
           doc = JSON.parse(content)
         } catch (parseErr) {
-          onErr(new Error('目标页面 JSON 解析失败'))
+          onErr(new Error('无法读取 ' + title + ' 的原始结构，已取消覆盖。'))
           return
         }
         if (!doc || typeof doc !== 'object' || Object.prototype.toString.call(doc) === '[object Array]') {
-          onErr(new Error('目标页面 JSON 格式无效'))
+          onErr(new Error('无法读取 ' + title + ' 的原始结构，已取消覆盖。'))
           return
         }
-        onOk(doc, validRevision(rev.revid) ? rev.revid : null)
+        if (doc.documentFormat === SD.PART) {
+          onErr(new Error('此名称对应已有结构的分片，请换一个结构名称。'))
+          return
+        }
+        if (doc.documentFormat === SD.MULTIPART && !validPartCount(doc.partCount)) {
+          onErr(new Error('旧分片索引无效，已取消覆盖。'))
+          return
+        }
+        onOk(doc, rev.revid)
       })
-      .fail(function (err) {
-        onErr(err instanceof Error ? err : new Error(String(err)))
-      })
+      .fail(failed)
   }
 
-  function editPage(api, req, onOk, onErr) {
+  function editPage(api, req, isIndex, onOk, onErr) {
+    function failed(code, data) {
+      if (!code && data && data.error && !data.error.code && data.error.info) {
+        onErr(new Error(data.error.info))
+        return
+      }
+      if (!isIndex) {
+        onErr(
+          new Error(
+            '分片 ' + req.title + ' 写入失败，索引未更新。请检查权限或换一个未使用的名称。'
+          )
+        )
+        return
+      }
+      onErr(requestError(code, data, '未能确认索引写入结果，请刷新核对后再试'))
+    }
     api
       .postWithToken('csrf', req)
       .done(function (data) {
-        if (data && data.edit && data.edit.result === 'Success') {
+        if (data && !data.error && data.edit && data.edit.result === 'Success') {
           onOk(data.edit)
           return
         }
-        if (data && data.error) {
-          var code = data.error.code || ''
-          var err = new Error(
-            code === 'articleexists'
-              ? '目标页或分片已存在，请换名另存'
-              : data.error.info || code || '编辑失败'
-          )
-          err.code = code
-          onErr(err)
-          return
-        }
-        onErr(new Error('编辑失败: ' + (data && data.edit && data.edit.result)))
+        failed(null, data)
       })
-      .fail(function (err) {
-        if (err === 'articleexists') {
-          var existsErr = new Error('目标页或分片已存在，请换名另存')
-          existsErr.code = 'articleexists'
-          onErr(existsErr)
-          return
-        }
-        onErr(err instanceof Error ? err : new Error(String(err)))
-      })
+      .fail(failed)
   }
 
   function runTasksSequential(tasks, onDone, onErr) {
@@ -190,7 +214,7 @@
           } else {
             req.createonly = 1
           }
-          editPage(api, req, function () {
+          editPage(api, req, isIndex, function () {
             next()
           }, fail)
         })
@@ -234,6 +258,10 @@
           doc = JSON.parse(text)
         } catch (e) {
           onErr(new Error('JSON 解析失败：' + e.message))
+          return
+        }
+        if (doc && (doc.documentFormat === SD.PART || doc.documentFormat === SD.MULTIPART)) {
+          onErr(new Error('请上传完整场景文件，不要单独上传索引或分片。'))
           return
         }
         var plan
