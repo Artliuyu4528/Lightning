@@ -279,6 +279,7 @@ public final class TessellatorCaptureState {
             }
             f.quadsForBlock.clear();
             f.active = false;
+            f.ownerThread = null;
             f.channel = null;
             f.windowMvBaselineValid = false;
             // 撤防兑现点：disarmWindows() 撞上在飞窗口时挂的标记在此消费（见 windowsDisarmPending）
@@ -307,14 +308,15 @@ public final class TessellatorCaptureState {
     /** 录制路径的 MODELVIEW 变换总门：旧动态扩展相位或 窗口基线已布防（两路径互斥，不会同时为真）。 */
     public static boolean isModelViewTransformArmed() {
         synchronized (CAPTURE) {
-            return CAPTURE.active && (CAPTURE.dynamicExtensionVertexRecording || CAPTURE.windowMvBaselineValid);
+            return isOwnedByCurrentThread(CAPTURE)
+                && (CAPTURE.dynamicExtensionVertexRecording || CAPTURE.windowMvBaselineValid);
         }
     }
 
     /** 是否有可用基线逆（旧动态扩展基线优先，其次窗口基线）。 */
     public static boolean hasActiveModelViewBaseline() {
         synchronized (CAPTURE) {
-            return CAPTURE.active
+            return isOwnedByCurrentThread(CAPTURE)
                 && (CAPTURE.dynamicExtensionInverseMvAtRenderStartValid || CAPTURE.windowMvBaselineValid);
         }
     }
@@ -337,7 +339,7 @@ public final class TessellatorCaptureState {
      */
     public static boolean isLegacyPerCellCapture() {
         synchronized (CAPTURE) {
-            return CAPTURE.active && CAPTURE.channel == CaptureChannel.LEGACY_PER_CELL;
+            return isOwnedByCurrentThread(CAPTURE) && CAPTURE.channel == CaptureChannel.LEGACY_PER_CELL;
         }
     }
 
@@ -355,13 +357,22 @@ public final class TessellatorCaptureState {
         f.currentQuadVerts.clear();
         f.dynamicExtensionVertexRecording = false;
         f.dynamicExtensionInverseMvAtRenderStartValid = false;
+        f.ownerThread = Thread.currentThread();
         f.active = true;
+    }
+
+    /**
+     * 仅对开启当前捕获窗口的线程返回真：防止 Angelica 2.2+ Celeritas 后台区块构建工作线程
+     * 在无 OpenGL 上下文的线程里误入录制状态、污染顶点缓冲或调用 {@code glGetFloat} 导致崩溃。
+     */
+    private static boolean isOwnedByCurrentThread(Frame f) {
+        return f.active && f.ownerThread == Thread.currentThread();
     }
 
     // ------------------------------------------------------------------ 旧 LEGACY_PER_CELL API（语义不变）
 
     public static boolean isRecording() {
-        return CAPTURE.active;
+        return isOwnedByCurrentThread(CAPTURE);
     }
 
     /**
@@ -400,6 +411,7 @@ public final class TessellatorCaptureState {
             f.windowQuadCount = 0;
             f.windowDynamicVertexCount = 0;
             f.windowMvBaselineValid = false;
+            f.ownerThread = Thread.currentThread();
             f.active = true;
         }
     }
@@ -409,8 +421,11 @@ public final class TessellatorCaptureState {
      * {@link CapturedVertex#textureBindHintAtVertex}，闭合四边形时再聚合为 {@link CapturedQuad#bindTextureHint}。
      */
     public static void noteTextureBind(ResourceLocation loc) {
+        if (loc == null || !isOwnedByCurrentThread(CAPTURE)) {
+            return;
+        }
         synchronized (CAPTURE) {
-            if (!CAPTURE.active || loc == null) {
+            if (!isOwnedByCurrentThread(CAPTURE)) {
                 return;
             }
             String dom = loc.getResourceDomain();
@@ -446,7 +461,7 @@ public final class TessellatorCaptureState {
     /** 为 true 时 {@link net.minecraft.client.model.ModelRenderer} 走内联绘制，且 Tessellator 顶点做相对 MODELVIEW 变换。 */
     public static boolean isDynamicExtensionVertexRecording() {
         synchronized (CAPTURE) {
-            return CAPTURE.active && CAPTURE.dynamicExtensionVertexRecording;
+            return isOwnedByCurrentThread(CAPTURE) && CAPTURE.dynamicExtensionVertexRecording;
         }
     }
 
@@ -563,6 +578,7 @@ public final class TessellatorCaptureState {
                 f.windowQuadCount);
             normalizeVerticesToBlockContract(f);
             f.active = false;
+            f.ownerThread = null;
             target.x = f.blockX;
             target.y = f.blockY;
             target.z = f.blockZ;
@@ -747,9 +763,12 @@ public final class TessellatorCaptureState {
 
     public static void onVertexRecorded(double x, double y, double z, double u, double v, int brightness, int colorArgb,
         double tessOffsetX, double tessOffsetY, double tessOffsetZ, int tessellatorDrawMode) {
+        if (!isOwnedByCurrentThread(CAPTURE)) {
+            return;
+        }
         synchronized (CAPTURE) {
             Frame fr = CAPTURE;
-            if (!fr.active) {
+            if (!isOwnedByCurrentThread(fr)) {
                 return;
             }
             if (fr.dynamicExtensionVertexRecording) {
@@ -879,6 +898,8 @@ public final class TessellatorCaptureState {
     private static final class Frame {
 
         volatile boolean active;
+        /** 开启当前捕获窗口的线程；非归属线程（如 Angelica Celeritas 区块构建线程）一律不进入录制。 */
+        volatile Thread ownerThread;
         int blockX;
         int blockY;
         int blockZ;
