@@ -19,11 +19,3 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
-Third-party components are not covered by this MIT grant. Each third-party
-component shipped with or consumed by this repository remains under its own
-license and copyright; see the NOTICE file at the repository root and the
-per-component license files (for example web/src/assets/fonts/OFL.txt for the
-bundled JetBrains Mono font files, and mod/gtnh/LICENSE for the GTNH mod
-subtree). This MIT license covers only the original Lightning source code,
-documentation, and original assets authored for this repository.

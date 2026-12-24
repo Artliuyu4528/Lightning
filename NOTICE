@@ -7,6 +7,14 @@ Original Lightning source code, documentation, and original assets authored for
 this repository are licensed under the MIT License, Copyright (c) 2026
 Windorain. Full text: LICENSE (repository root).
 
+Third-party components are not covered by this MIT grant. Each third-party
+component shipped with or consumed by this repository remains under its own
+license and copyright; see the entries in this file and the
+per-component license files (for example web/src/assets/fonts/OFL.txt for the
+bundled JetBrains Mono font files, and mod/gtnh/LICENSE for the GTNH mod
+subtree). This MIT license covers only the original Lightning source code,
+documentation, and original assets authored for this repository.
+
 JetBrains Mono
 --------------
   web/src/assets/fonts/JetBrainsMono-Regular.woff2
