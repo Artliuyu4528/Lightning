@@ -134,6 +134,10 @@ public final class MeshCaptureService {
      * @param writeRaw {@code true} 时写出明文 Raw（含 {@code documentFormat: Raw}）；默认 {@code false} 为 Compact 信封。
      */
     public static void enrichAndWriteClientExport(String fileName, byte[] utf8Json, boolean writeRaw) throws Exception {
+        String safeFileName = com.lightning.mod.core.session.ExportSceneWriter.requireSafeFileName(fileName);
+        if (!safeFileName.endsWith(".json")) {
+            throw new IllegalArgumentException("非法导出文件名（必须以 .json 结尾）: " + safeFileName);
+        }
         JsonParser parser = new JsonParser();
         JsonObject root = parser.parse(new String(utf8Json, StandardCharsets.UTF_8))
             .getAsJsonObject();
@@ -142,7 +146,15 @@ public final class MeshCaptureService {
         if (!dir.exists() && !dir.mkdirs()) {
             throw new IllegalStateException("Cannot mkdir: " + dir.getAbsolutePath());
         }
-        File out = new File(dir, fileName);
+        java.nio.file.Path baseDir = dir.toPath()
+            .toAbsolutePath()
+            .normalize();
+        java.nio.file.Path targetPath = baseDir.resolve(safeFileName)
+            .normalize();
+        if (!targetPath.startsWith(baseDir) || !baseDir.equals(targetPath.getParent())) {
+            throw new IllegalArgumentException("导出文件路径越出 structure_exports 目录: " + safeFileName);
+        }
+        File out = targetPath.toFile();
         try (java.io.OutputStreamWriter w = new java.io.OutputStreamWriter(
             new java.io.FileOutputStream(out),
             StandardCharsets.UTF_8)) {

@@ -5,6 +5,7 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.OutputStreamWriter;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.util.Map;
 import java.util.TreeMap;
 
@@ -292,6 +293,42 @@ public final class ExportSceneWriter {
     }
 
     /**
+     * 校验单段输出文件名，防止通过 {@code ../}、路径分隔符、盘符冒号或控制字符穿越目标目录。
+     *
+     * @param name 文件名（不含目录段；支持中文等合法 UTF-8 字符）
+     * @return 原文件名
+     * @throws IllegalArgumentException 文件名为空或包含非法路径字符
+     */
+    public static String requireSafeFileName(String name) {
+        if (name == null || name.trim()
+            .isEmpty()) {
+            throw new IllegalArgumentException("输出文件名不能为空");
+        }
+        if (".".equals(name) || "..".equals(name) || name.contains("..")) {
+            throw new IllegalArgumentException("非法输出文件名（禁止 ..）: " + name);
+        }
+        for (int i = 0; i < name.length(); i++) {
+            char c = name.charAt(i);
+            if (c == '/' || c == '\\' || c == ':' || c == '\0' || c < 0x20 || c == 0x7F) {
+                throw new IllegalArgumentException("非法输出文件名（禁止路径分隔符、冒号或控制字符）: " + name);
+            }
+        }
+        return name;
+    }
+
+    private static File resolveContainedFile(File outDir, String fullFileName) throws IOException {
+        Path baseDir = outDir.toPath()
+            .toAbsolutePath()
+            .normalize();
+        Path target = baseDir.resolve(fullFileName)
+            .normalize();
+        if (!target.startsWith(baseDir) || !baseDir.equals(target.getParent())) {
+            throw new IOException("目标路径越出产物目录: " + fullFileName);
+        }
+        return target.toFile();
+    }
+
+    /**
      * 写盘（不登记；登记是 cp 侧 {@code ArtifactStore} 的职责）。
      *
      * @param outDir        产物目录（调用方给出：命令通道传 {@code structure_exports}，cp 传 run 目录内子目录）
@@ -304,10 +341,11 @@ public final class ExportSceneWriter {
         if (outDir == null) {
             throw new IOException("产物目录为 null");
         }
+        String safeName = requireSafeFileName(fileNameNoExt);
         if (!outDir.exists() && !outDir.mkdirs()) {
             throw new IOException("无法创建目录: " + outDir.getAbsolutePath());
         }
-        File out = new File(outDir, fileNameNoExt + ".json");
+        File out = resolveContainedFile(outDir, safeName + ".json");
         try (FileOutputStream fos = new FileOutputStream(out)) {
             fos.write(bytes == null ? new byte[0] : bytes);
         }
@@ -319,10 +357,11 @@ public final class ExportSceneWriter {
         if (outDir == null) {
             throw new IOException("产物目录为 null");
         }
+        String safeName = requireSafeFileName(fileNameNoExt);
         if (!outDir.exists() && !outDir.mkdirs()) {
             throw new IOException("无法创建目录: " + outDir.getAbsolutePath());
         }
-        File out = new File(outDir, fileNameNoExt + ".json");
+        File out = resolveContainedFile(outDir, safeName + ".json");
         try (OutputStreamWriter w = new OutputStreamWriter(new FileOutputStream(out), StandardCharsets.UTF_8)) {
             w.write(text == null ? "" : text);
         }

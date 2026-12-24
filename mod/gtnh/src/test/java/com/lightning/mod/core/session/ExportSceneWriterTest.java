@@ -357,6 +357,46 @@ public class ExportSceneWriterTest {
         }
     }
 
+    /** 路径穿越文件名必须在写盘与设置阶段被显式拒绝，不得在目标目录外落盘。 */
+    @Test
+    public void writeToAndSetOutputNameRejectPathTraversal() throws Exception {
+        java.nio.file.Path tmp = java.nio.file.Files.createTempDirectory("sde-export-traversal");
+        try {
+            java.io.File outDir = new java.io.File(tmp.toFile(), "exports");
+            String[] badNames = { "../escape", "..\\escape", "a/b", "a\\b", "C:evil", "..", ".", "bad\0name", "   " };
+            for (String bad : badNames) {
+                try {
+                    ExportSceneWriter.writeTo(outDir, bad, "{}".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    fail("writeTo 应拒绝非法文件名: " + bad);
+                } catch (IllegalArgumentException expected) {
+                    // 预期
+                }
+                try {
+                    ExportSceneWriter.writeTextTo(outDir, bad, "{}");
+                    fail("writeTextTo 应拒绝非法文件名: " + bad);
+                } catch (IllegalArgumentException expected) {
+                    // 预期
+                }
+                try {
+                    ExportSession.get()
+                        .setOutputName(bad);
+                    fail("setOutputName 应拒绝非法文件名: " + bad);
+                } catch (IllegalArgumentException expected) {
+                    // 预期
+                }
+            }
+            assertFalse("被拒绝后不应在父目录写出逃逸文件", new java.io.File(tmp.toFile(), "escape.json").exists());
+
+            // 合法 UTF-8（含中文与点号）仍应允许
+            java.io.File ok = ExportSceneWriter
+                .writeTo(outDir, "高炉_v2.9", "{}".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            assertTrue(ok.isFile());
+            assertEquals("高炉_v2.9.json", ok.getName());
+        } finally {
+            deleteRecursively(tmp.toFile());
+        }
+    }
+
     private static void deleteRecursively(java.io.File f) {
         java.io.File[] kids = f.listFiles();
         if (kids != null) {
