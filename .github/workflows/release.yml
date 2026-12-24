@@ -1,0 +1,143 @@
+# 一键发布：Actions 页面选本工作流，点 Run workflow。
+# 版本号留空时取最新版本的末位加一。流程依次构建并测试前端与模组，全部通过后打标签、创建 Release。
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '版本号，如 1.2.3 或 1.2.3-pre。留空时取最新版本的末位加一'
+        required: false
+        default: ''
+      dry_run:
+        description: '只构建和测试，产物作为附件上传，不发布'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: 构建并发布
+    # 模组构建脚本通过 npm.cmd 打包前端，需要 Windows
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: 确定版本号
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          if [[ "$DRY_RUN" != "true" && "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]]; then
+            echo "::error::只能从 $DEFAULT_BRANCH 分支发布"; exit 1
+          fi
+          version="$INPUT_VERSION"
+          if [[ -z "$version" ]]; then
+            released=$(git tag --points-at HEAD | grep -E '^[0-9]+\.[0-9]+\.[0-9]+' || true)
+            if [[ -n "$released" && "$DRY_RUN" != "true" ]]; then
+              echo "::error::当前提交已经发布为 $(echo $released)，没有新内容"; exit 1
+            fi
+            latest=$(git tag | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
+            if [[ -z "$latest" ]]; then
+              echo "::error::还没有任何版本标签，请填写版本号"; exit 1
+            fi
+            version="${latest%.*}.$(( ${latest##*.} + 1 ))"
+          fi
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-pre)?$ ]]; then
+            echo "::error::版本号应形如 1.2.3 或 1.2.3-pre"; exit 1
+          fi
+          if git rev-parse -q --verify "refs/tags/$version" > /dev/null; then
+            echo "::error::标签 $version 已存在"; exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "版本号 $version，提交 $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+
+      - name: 构建并测试前端
+        working-directory: web
+        env:
+          COREPACK_ENABLE_DOWNLOAD_PROMPT: '0'
+        run: |
+          corepack enable
+          pnpm install --frozen-lockfile
+          pnpm run build:all
+          pnpm test
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: zulu
+          java-version: |
+            8
+            17
+            21
+            25
+
+      - uses: gradle/actions/setup-gradle@v5
+
+      - name: 构建并测试模组
+        working-directory: mod/gtnh
+        run: ./gradlew.bat assemble test "-PmodVersion=$VERSION" --no-configuration-cache --stacktrace
+
+      - name: 整理发布文件
+        working-directory: web
+        env:
+          COREPACK_ENABLE_DOWNLOAD_PROMPT: '0'
+        run: |
+          set -euo pipefail
+          mkdir ../release
+          cp "../mod/gtnh/build/libs/lightning-$VERSION.jar" "../mod/gtnh/build/libs/lightning-$VERSION-sources.jar" ../release/
+          cp dist/StructureRender.js dist/StructureRender.css ../LICENSE ../NOTICE ../release/
+          pnpm licenses list --prod --json > licenses.json
+          node -e '
+            const fs = require("fs"), path = require("path");
+            const groups = JSON.parse(fs.readFileSync("licenses.json", "utf8"));
+            let out = "";
+            for (const [license, packages] of Object.entries(groups)) {
+              for (const p of packages) {
+                for (const dir of p.paths) {
+                  const files = fs.readdirSync(dir).filter(f => /^(licen[sc]e|notice|ofl)/i.test(f));
+                  out += `===== ${p.name} (${license}) =====\n`;
+                  if (p.author) out += `${p.author}\n`;
+                  for (const f of files) out += fs.readFileSync(path.join(dir, f), "utf8").trim() + "\n";
+                  out += "\n";
+                }
+              }
+            }
+            fs.writeFileSync("../release/THIRD-PARTY-LICENSES.txt", out);
+          '
+          ls -l ../release
+
+      - name: 上传构建产物
+        if: inputs.dry_run
+        uses: actions/upload-artifact@v4
+        with:
+          name: lightning-${{ env.VERSION }}
+          path: release/
+
+      - name: 创建 Release
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          prerelease=""
+          [[ "$VERSION" == *-pre ]] && prerelease="--prerelease"
+          notes="- \`lightning-$VERSION.jar\`：放进 GTNH 客户端的 \`mods/\` 目录，命令为 \`/sde\`
+          - \`StructureRender.js\`、\`StructureRender.css\`：维基嵌入查看器"
+          gh release create "$VERSION" --target "$GITHUB_SHA" --title "$VERSION" \
+            --notes "$notes" --generate-notes $prerelease release/*

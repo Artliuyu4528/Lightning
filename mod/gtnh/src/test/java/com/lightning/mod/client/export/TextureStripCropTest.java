@@ -267,7 +267,7 @@ public class TextureStripCropTest {
     @Test
     public void embedderReconcilesDiskPngBeforeFramesFallback() throws IOException {
         String flat = flattenedEmbedderSource();
-        int diskHit = flat.indexOf("tryLoadPngForNormalizedLocator(rm, locator)");
+        int diskHit = flat.indexOf("tryLoadPngForNormalizedLocator(rm, diskLocator)");
         int crop = flat.indexOf("cropHorizontalStripColumnIfAny(fromDisk, locator, standalone, spriteAtlas, null)");
         int frames = flat.indexOf("getFrameTextureData(0)");
         assertTrue("找不到磁盘首探点（源码形态变了，需同步本判据）", diskHit >= 0);
