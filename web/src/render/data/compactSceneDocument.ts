@@ -15,6 +15,9 @@ import { COMPACT_PAYLOAD_ENCODING } from '@/render/schema/types'
  */
 export const PLAIN_BASE64_PAYLOAD_ENCODING = 'base64(json)' as const
 
+/** Envelope 解压后允许的最大 UTF-8 字节数（128 MiB），防止 gzip 炸弹耗尽内存。 */
+export const MAX_ENVELOPE_DECOMPRESSED_BYTES = 128 * 1024 * 1024
+
 /** 已支持的载荷编码（Envelope 编码的两个取值）。 */
 export const SUPPORTED_PAYLOAD_ENCODINGS = [COMPACT_PAYLOAD_ENCODING, PLAIN_BASE64_PAYLOAD_ENCODING] as const
 
@@ -34,14 +37,37 @@ function base64ToUint8Array(b64: string): Uint8Array {
   return out
 }
 
-async function gunzip(bytes: Uint8Array): Promise<Uint8Array> {
+async function gunzip(bytes: Uint8Array, maxBytes = MAX_ENVELOPE_DECOMPRESSED_BYTES): Promise<Uint8Array> {
   if (typeof DecompressionStream === 'undefined') {
     throw new Error('当前环境不支持 DecompressionStream（gzip），无法解压 Envelope 场景')
   }
   const ds = new DecompressionStream('gzip')
   const stream = new Blob([bytes]).stream().pipeThrough(ds)
-  const buf = await new Response(stream).arrayBuffer()
-  return new Uint8Array(buf)
+  const reader = stream.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  try {
+    for (;;) {
+      const { value, done } = await reader.read()
+      if (done) break
+      if (!value) continue
+      total += value.byteLength
+      if (total > maxBytes) {
+        await reader.cancel()
+        throw new Error(`Envelope payload 解压后体积超过上限（${maxBytes} 字节）`)
+      }
+      chunks.push(value)
+    }
+  } finally {
+    reader.releaseLock()
+  }
+  const out = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) {
+    out.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return out
 }
 
 /** `canonicalizeEnvelopeInPlace` 会把根上 `documentFormat` 折入 `meta`，此时仍须识别为 Envelope 信封。 */
@@ -107,7 +133,10 @@ export function sceneStableStringIdFromDocument(document: unknown): string {
  * 生产形态 `base64(gzip(json))` 与 fixture 形态 `base64(json)` 都由此读取；
  * 未知 `payloadEncoding` 仍显式报错（既有行为不变）。
  */
-export async function decodeEnvelopePayload(document: EnvelopePayloadDocument): Promise<Record<string, unknown>> {
+export async function decodeEnvelopePayload(
+  document: EnvelopePayloadDocument,
+  options?: { readonly maxDecompressedBytes?: number },
+): Promise<Record<string, unknown>> {
   if (!(SUPPORTED_PAYLOAD_ENCODINGS as readonly unknown[]).includes(document.payloadEncoding)) {
     throw new Error(
       `不支持的 payloadEncoding：期望 "${COMPACT_PAYLOAD_ENCODING}" 或 "${PLAIN_BASE64_PAYLOAD_ENCODING}"，` +
@@ -117,10 +146,14 @@ export async function decodeEnvelopePayload(document: EnvelopePayloadDocument): 
   if (typeof document.payload !== 'string' || document.payload.length === 0) {
     throw new Error('Envelope 文档缺少非空 payload 字符串')
   }
+  const maxBytes = options?.maxDecompressedBytes ?? MAX_ENVELOPE_DECOMPRESSED_BYTES
   const bytes = base64ToUint8Array(document.payload)
+  if (bytes.byteLength > maxBytes) {
+    throw new Error(`Envelope payload 体积超过上限（${maxBytes} 字节）`)
+  }
 
   const direct = tryParseUtf8Json(bytes)
-  const inner = direct ?? (await parseGunzippedPayload(bytes))
+  const inner = direct ?? (await parseGunzippedPayload(bytes, maxBytes))
   if (inner === null || typeof inner !== 'object' || Array.isArray(inner)) {
     throw new Error('Envelope payload 解压后须为 JSON 对象')
   }
@@ -162,10 +195,10 @@ function tryParseUtf8Json(bytes: Uint8Array): unknown | null {
   }
 }
 
-async function parseGunzippedPayload(bytes: Uint8Array): Promise<unknown> {
+async function parseGunzippedPayload(bytes: Uint8Array, maxBytes: number): Promise<unknown> {
   let decoded: Uint8Array
   try {
-    decoded = await gunzip(bytes)
+    decoded = await gunzip(bytes, maxBytes)
   } catch (e) {
     throw new Error(
       `Envelope payload 既不是 JSON 文本，也无法 gunzip 解压：${e instanceof Error ? e.message : String(e)}`,

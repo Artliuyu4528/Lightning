@@ -445,6 +445,15 @@ $(function () {
         return m ? m[1].replace(/\.json$/i, '') : ''
       }
 
+      var DEFAULT_MAX_PART_COUNT = 6
+
+      function maxPartCount() {
+        var SD = window.WSRStructureData
+        return (SD && typeof SD.MAX_PART_COUNT === 'number' && SD.MAX_PART_COUNT > 0)
+          ? SD.MAX_PART_COUNT
+          : DEFAULT_MAX_PART_COUNT
+      }
+
       function isMultipartIndexDoc(doc) {
         return !!(doc && doc.documentFormat === 'Envelope/multipart' && doc.partCount > 0)
       }
@@ -454,8 +463,14 @@ $(function () {
       }
 
       function partTitlesForIndex(indexDoc, base) {
-        var b = indexDoc.base || base
+        if (!isMultipartIndexDoc(indexDoc)) {
+          return []
+        }
         var n = indexDoc.partCount
+        if (typeof n !== 'number' || !isFinite(n) || Math.floor(n) !== n || n <= 0 || n > maxPartCount()) {
+          return []
+        }
+        var b = indexDoc.base || base
         var out = []
         var i
         for (i = 1; i <= n; i++) {

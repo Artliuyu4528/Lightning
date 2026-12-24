@@ -64,6 +64,13 @@ export const SUPPORTED_PAYLOAD_ENCODINGS: readonly string[] = Object.freeze([
 ])
 
 /**
+ * Envelope 解压后允许的最大 UTF-8 字节数（128 MiB）。
+ *
+ * 防止高压缩比 gzip 炸弹在浏览器或 Node 端耗尽内存（流式解压期间一旦越界即中止）。
+ */
+export const MAX_ENVELOPE_DECOMPRESSED_BYTES = 128 * 1024 * 1024
+
+/**
  * 本实现钉死的 gzip MTIME（0 = "未设置"，gzip 规范允许）。
  *
  * 为什么是 0 而不是"当前时间"：本模块是**纯适配器**，读全局时钟会让同一输入在不同
@@ -176,15 +183,57 @@ function gzip(bytes: Uint8Array): Uint8Array {
   return pako.gzip(bytes, { header: { time: GZIP_MTIME_PINNED } } as pako.DeflateOptions)
 }
 
-function gunzip(bytes: Uint8Array): Uint8Array {
-  return pako.ungzip(bytes)
+/** 哨兵错误：流式解压超过字节上限时立刻中止 zlib 循环。 */
+class DecompressLimitExceededError extends Error {
+  readonly maxBytes: number
+  constructor(maxBytes: number) {
+    super(`Envelope payload decompressed size exceeds limit (${maxBytes} bytes)`)
+    this.maxBytes = maxBytes
+  }
 }
 
-/** 显式 try/catch 包裹的 gunzip（失败返回结构化错误，不抛到调用方）。 */
-function gunzipResult(bytes: Uint8Array): Result<Uint8Array> {
+function gunzipBounded(bytes: Uint8Array, maxBytes: number): Uint8Array {
+  const chunks: Uint8Array[] = []
+  let total = 0
+  let ended = false
+  let endStatus = 0
+  const inflator = new pako.Inflate()
+  inflator.onData = (chunk: pako.Data) => {
+    const view =
+      chunk instanceof Uint8Array
+        ? chunk.slice()
+        : new Uint8Array(chunk.slice(0))
+    total += view.byteLength
+    if (total > maxBytes) {
+      throw new DecompressLimitExceededError(maxBytes)
+    }
+    chunks.push(view)
+  }
+  inflator.onEnd = (status: number) => {
+    ended = true
+    endStatus = status
+  }
+  inflator.push(bytes, true)
+  if (!ended || endStatus !== 0) {
+    throw new Error(inflator.msg || `gzip inflate error (${endStatus || 'truncated'})`)
+  }
+  const out = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) {
+    out.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return out
+}
+
+/** 显式 try/catch 包裹的有界 gunzip（失败返回结构化错误，不抛到调用方）。 */
+function gunzipResult(bytes: Uint8Array, maxBytes: number): Result<Uint8Array> {
   try {
-    return ok(gunzip(bytes))
+    return ok(gunzipBounded(bytes, maxBytes))
   } catch (e) {
+    if (e instanceof DecompressLimitExceededError) {
+      return err(invalidValue({ reason: 'envelopePayloadTooLarge', maxBytes: e.maxBytes }))
+    }
     return err(invalidValue({ reason: 'envelopePayloadNotGzip', detail: e instanceof Error ? e.message : String(e) }))
   }
 }
@@ -200,7 +249,11 @@ function gunzipResult(bytes: Uint8Array): Result<Uint8Array> {
  * 会让 `base64(json)` 的 fixture 直接失败 —— 而两者共用同一路径正是 B-1 里
  * 「两种载荷形态共用同一读取路径」（`docs/protocol.md` 的 Envelope「编码」小节）的要求。
  */
-export function decodeEnvelopePayload(payloadEncoding: unknown, payload: unknown): Result<Record<string, unknown>> {
+export function decodeEnvelopePayload(
+  payloadEncoding: unknown,
+  payload: unknown,
+  options: EnvelopeCodecOptions = {},
+): Result<Record<string, unknown>> {
   if (!SUPPORTED_PAYLOAD_ENCODINGS.includes(String(payloadEncoding))) {
     // 未知取值**显式报错**（契约原文），不静默退化成"当 Plain 解析"。
     return err(
@@ -214,15 +267,19 @@ export function decodeEnvelopePayload(payloadEncoding: unknown, payload: unknown
   if (typeof payload !== 'string' || payload.length === 0) {
     return err(invalidValue({ reason: 'envelopeMissingPayload' }))
   }
+  const maxBytes = options.maxDecompressedBytes ?? MAX_ENVELOPE_DECOMPRESSED_BYTES
   const bytes = base64ToBytes(payload)
   if (!bytes.ok) return bytes
+  if (bytes.value.byteLength > maxBytes) {
+    return err(invalidValue({ reason: 'envelopePayloadTooLarge', maxBytes }))
+  }
 
   const direct = tryParseUtf8Json(bytes.value)
   if (direct !== null) {
     if (!isPlainObject(direct)) return err(invalidValue({ reason: 'envelopePayloadNotObject', branch: 'plainJson' }))
     return ok(direct)
   }
-  const unzipped = gunzipResult(bytes.value)
+  const unzipped = gunzipResult(bytes.value, maxBytes)
   if (!unzipped.ok) return unzipped
   const text = new TextDecoder('utf-8').decode(unzipped.value)
   let parsed: unknown
@@ -252,6 +309,8 @@ function tryParseUtf8Json(bytes: Uint8Array): unknown | null {
 export interface EnvelopeCodecOptions {
   /** `meta` 键集（缺省 {@link ENVELOPE_META_KEYS}）。 */
   readonly metaKeys?: readonly string[]
+  /** 解压后允许的最大字节数（缺省 {@link MAX_ENVELOPE_DECOMPRESSED_BYTES}）。 */
+  readonly maxDecompressedBytes?: number
 }
 
 /**
@@ -273,7 +332,7 @@ export function decodeEnvelope(doc: unknown, options: EnvelopeCodecOptions = {})
   if (!isPlainObject(doc.meta)) return err(invalidValue({ reason: 'envelopeMissingMeta' }))
   const keys = options.metaKeys ?? ENVELOPE_META_KEYS
 
-  const inner = decodeEnvelopePayload(doc.payloadEncoding, doc.payload)
+  const inner = decodeEnvelopePayload(doc.payloadEncoding, doc.payload, options)
   if (!inner.ok) return inner
 
   const meta = { ...doc.meta }
