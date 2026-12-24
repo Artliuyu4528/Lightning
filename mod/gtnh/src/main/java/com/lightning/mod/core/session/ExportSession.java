@@ -326,7 +326,7 @@ public final class ExportSession {
     public void setOutputName(String name) {
         synchronized (LOCK) {
             if (name != null && !name.isEmpty()) {
-                outputName = ExportSceneWriter.requireSafeFileName(name);
+                outputName = ExportSceneWriter.requireSafeBaseName(name);
             }
         }
     }

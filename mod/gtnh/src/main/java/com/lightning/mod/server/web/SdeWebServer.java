@@ -10,17 +10,22 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import com.google.gson.Gson;
@@ -30,7 +35,7 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParseException;
 import com.google.gson.JsonParser;
-import com.lightning.mod.core.export.PendingDumpFiles;
+import com.lightning.mod.core.session.ExportSceneWriter;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpHandler;
 import com.sun.net.httpserver.HttpServer;
@@ -57,8 +62,9 @@ public final class SdeWebServer {
     /** 单次 HTTP 请求体上限（32 MiB），防止恶意/异常大包耗尽堆内存。 */
     static final int MAX_BODY_BYTES = 32 * 1024 * 1024;
 
-    /** 有界守护线程池大小：避免单线程阻塞或无界建线程。 */
+    /** 有界守护线程池大小与等待队列容量：避免单线程阻塞或无界排队耗尽内存。 */
     private static final int WORKER_THREADS = 4;
+    private static final int WORKER_QUEUE_CAPACITY = 64;
 
     private static final AtomicInteger WORKER_SEQ = new AtomicInteger(1);
 
@@ -133,15 +139,22 @@ public final class SdeWebServer {
                 // 仅监听本机回环地址 127.0.0.1，避免将本地工作区 REST 接口暴露到局域网/公网。
                 server = HttpServer.create(new InetSocketAddress(loopback, tryPort), 0);
                 server.createContext("/", new RootHandler());
-                exec = Executors.newFixedThreadPool(WORKER_THREADS, new ThreadFactory() {
+                exec = new ThreadPoolExecutor(
+                    WORKER_THREADS,
+                    WORKER_THREADS,
+                    0L,
+                    TimeUnit.MILLISECONDS,
+                    new ArrayBlockingQueue<Runnable>(WORKER_QUEUE_CAPACITY),
+                    new ThreadFactory() {
 
-                    @Override
-                    public Thread newThread(Runnable r) {
-                        Thread t = new Thread(r, "sde-web-" + WORKER_SEQ.getAndIncrement());
-                        t.setDaemon(true);
-                        return t;
-                    }
-                });
+                        @Override
+                        public Thread newThread(Runnable r) {
+                            Thread t = new Thread(r, "sde-web-" + WORKER_SEQ.getAndIncrement());
+                            t.setDaemon(true);
+                            return t;
+                        }
+                    },
+                    new ThreadPoolExecutor.CallerRunsPolicy());
                 server.setExecutor(exec);
                 server.start();
                 this.httpServer = server;
@@ -322,15 +335,16 @@ public final class SdeWebServer {
     }
 
     /**
-     * 允许 UTF-8 文件名（含中文）；仍禁止路径分隔与 “..”，{@link #readExportJson} 再用 realPath 防穿越。
+     * 与导出写入器共享唯一文件名规则：允许合法 UTF-8 文件名（含中文），禁止路径穿越与内部保留名，
+     * {@link #readExportJson} 再用 realPath 防符号链接逃逸。
      */
     private static boolean isSafeExportFileName(String name) {
-        if (name == null || name.isEmpty()) return false;
-        if (name.contains("..") || name.indexOf('/') >= 0 || name.indexOf('\\') >= 0) return false;
-        if (name.indexOf('\0') >= 0 || name.indexOf(':') >= 0) return false;
-        if (!name.endsWith(".json")) return false;
-        if (WORKSPACE_FILE.equals(name) || PendingDumpFiles.FILE_NAME.equals(name)) return false;
-        return true;
+        try {
+            ExportSceneWriter.requireSafeExportJsonFileName(name);
+            return true;
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
     }
 
     private static JsonElement parseJsonOrNull(String body) {
@@ -539,11 +553,7 @@ public final class SdeWebServer {
         }
         List<File> list = new ArrayList<>();
         for (File f : all) {
-            if (f.isFile() && f.getName()
-                .endsWith(".json")) {
-                String n = f.getName();
-                if (WORKSPACE_FILE.equals(n)) continue;
-                if (PendingDumpFiles.FILE_NAME.equals(n)) continue;
+            if (f.isFile() && isSafeExportFileName(f.getName())) {
                 list.add(f);
             }
         }
@@ -590,14 +600,41 @@ public final class SdeWebServer {
     }
 
     private void writeWorkspaceDocument(JsonObject doc) throws IOException {
-        File dir = exportDir();
-        if (!dir.exists() && !dir.mkdirs()) {
-            throw new IOException("无法创建目录");
+        Path baseDir = exportDir().toPath()
+            .toAbsolutePath()
+            .normalize();
+        Files.createDirectories(baseDir);
+        Path realBase = baseDir.toRealPath();
+        Path target = realBase.resolve(WORKSPACE_FILE)
+            .normalize();
+        if (Files.exists(target, LinkOption.NOFOLLOW_LINKS) && Files.isSymbolicLink(target)) {
+            throw new IOException("拒绝写入符号链接工作区文件");
         }
-        Files.write(
-            workspaceFile().toPath(),
-            GSON_PRETTY.toJson(doc)
-                .getBytes(StandardCharsets.UTF_8));
+        Path tmp = Files.createTempFile(realBase, ".sde-ws-", ".tmp");
+        boolean moved = false;
+        try {
+            Files.write(
+                tmp,
+                GSON_PRETTY.toJson(doc)
+                    .getBytes(StandardCharsets.UTF_8));
+            if (Files.exists(target, LinkOption.NOFOLLOW_LINKS) && Files.isSymbolicLink(target)) {
+                throw new IOException("拒绝覆盖符号链接工作区文件");
+            }
+            try {
+                Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException e) {
+                Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
+            }
+            moved = true;
+        } finally {
+            if (!moved) {
+                try {
+                    Files.deleteIfExists(tmp);
+                } catch (IOException ignored) {
+                    // 尽力清理临时文件
+                }
+            }
+        }
     }
 
     private JsonObject patchWorkspaceDocument(JsonObject patch) throws IOException {

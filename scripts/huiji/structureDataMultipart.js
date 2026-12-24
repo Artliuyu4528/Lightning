@@ -250,10 +250,14 @@
     if (!isMultipartIndex(indexDoc)) {
       return null
     }
+    var n = indexDoc.partCount
+    if (typeof n !== 'number' || !isFinite(n) || Math.floor(n) !== n || n <= 0 || n > 32) {
+      return null
+    }
     var b = normalizeBase(base || indexDoc.base)
     var out = []
     var i
-    for (i = 1; i <= indexDoc.partCount; i++) {
+    for (i = 1; i <= n; i++) {
       out.push(partTitle(b, i))
     }
     return out
@@ -273,6 +277,11 @@
       oldCount = existingIndexDoc.partCount
     } else if (knownOldPartCount > 0) {
       oldCount = knownOldPartCount
+    }
+    if (typeof oldCount !== 'number' || !isFinite(oldCount) || Math.floor(oldCount) !== oldCount || oldCount < 0) {
+      oldCount = 0
+    } else if (oldCount > 32) {
+      oldCount = 32
     }
     var i
     if (newPlan.mode === 'single') {

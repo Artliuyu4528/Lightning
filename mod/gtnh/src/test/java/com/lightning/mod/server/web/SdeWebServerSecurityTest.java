@@ -164,17 +164,44 @@ public class SdeWebServerSecurityTest {
 
     @Test
     public void exportEndpointServesValidFileAndRejectsTraversalOrMissing() throws Exception {
-        Files.write(tempDir.resolve("demo.json"), "{\"ok\":1}".getBytes(StandardCharsets.UTF_8));
+        // 服务端写出 → 客户端接收校验 → 工作台列出与读取 全链路往返一致
+        String[] validBaseNames = { "demo", "v1.0", "高炉_v2.9" };
+        for (String base : validBaseNames) {
+            com.lightning.mod.core.session.ExportSession.get()
+                .setOutputName(base);
+            File written = com.lightning.mod.core.session.ExportSceneWriter
+                .writeTextTo(tempDir.toFile(), base, "{\"name\":\"" + base + "\"}");
+            String fileName = com.lightning.mod.core.session.ExportSceneWriter
+                .requireSafeExportJsonFileName(written.getName());
+            String encoded = java.net.URLEncoder.encode(fileName, "UTF-8")
+                .replace("+", "%20");
+            RawResponse got = sendRaw("GET", "/api/v1/exports/" + encoded, "Bearer " + TEST_TOKEN, null, null);
+            assertEquals("服务端写出与工作台读取应一致通过: " + fileName, 200, got.status);
+            assertTrue(got.body.contains(base));
+        }
 
-        RawResponse ok = sendRaw("GET", "/api/v1/exports/demo.json", "Bearer " + TEST_TOKEN, null, null);
-        assertEquals(200, ok.status);
-        assertTrue(ok.body.contains("\"ok\":1"));
+        RawResponse listResp = sendRaw("GET", "/api/v1/exports", "Bearer " + TEST_TOKEN, null, null);
+        assertEquals(200, listResp.status);
+        assertTrue(listResp.body.contains("demo.json"));
+        assertTrue(listResp.body.contains("v1.0.json"));
+        assertTrue(listResp.body.contains("高炉_v2.9.json"));
 
         RawResponse missing = sendRaw("GET", "/api/v1/exports/nonexistent.json", "Bearer " + TEST_TOKEN, null, null);
         assertEquals(404, missing.status);
 
         RawResponse traversal = sendRaw("GET", "/api/v1/exports/..%5Csecret.json", "Bearer " + TEST_TOKEN, null, null);
         assertEquals(400, traversal.status);
+
+        RawResponse reservedWs = sendRaw(
+            "GET",
+            "/api/v1/exports/_sde_workspace.json",
+            "Bearer " + TEST_TOKEN,
+            null,
+            null);
+        assertEquals(400, reservedWs.status);
+
+        RawResponse trailingDot = sendRaw("GET", "/api/v1/exports/v1..json", "Bearer " + TEST_TOKEN, null, null);
+        assertEquals(400, trailingDot.status);
     }
 
     private RawResponse sendRaw(String method, String path, String auth, String origin, String body)

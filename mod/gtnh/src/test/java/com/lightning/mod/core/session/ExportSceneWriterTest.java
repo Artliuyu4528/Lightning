@@ -363,7 +363,8 @@ public class ExportSceneWriterTest {
         java.nio.file.Path tmp = java.nio.file.Files.createTempDirectory("sde-export-traversal");
         try {
             java.io.File outDir = new java.io.File(tmp.toFile(), "exports");
-            String[] badNames = { "../escape", "..\\escape", "a/b", "a\\b", "C:evil", "..", ".", "bad\0name", "   " };
+            String[] badNames = { "../escape", "..\\escape", "a/b", "a\\b", "C:evil", "..", ".", "bad\0name", "   ",
+                "v1.", " leading", "trailing ", "_sde_workspace", "pending_dump", "PENDING_DUMP" };
             for (String bad : badNames) {
                 try {
                     ExportSceneWriter.writeTo(outDir, bad, "{}".getBytes(java.nio.charset.StandardCharsets.UTF_8));
@@ -387,13 +388,59 @@ public class ExportSceneWriterTest {
             }
             assertFalse("被拒绝后不应在父目录写出逃逸文件", new java.io.File(tmp.toFile(), "escape.json").exists());
 
-            // 合法 UTF-8（含中文与点号）仍应允许
-            java.io.File ok = ExportSceneWriter
-                .writeTo(outDir, "高炉_v2.9", "{}".getBytes(java.nio.charset.StandardCharsets.UTF_8));
-            assertTrue(ok.isFile());
-            assertEquals("高炉_v2.9.json", ok.getName());
+            // 合法 UTF-8（含中文与中间点号）在服务端写出与客户端接收两端严格同源一致
+            String[] goodNames = { "demo", "v1.0", "高炉_v2.9" };
+            for (String good : goodNames) {
+                java.io.File written = ExportSceneWriter
+                    .writeTo(outDir, good, "{}".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                assertTrue(written.isFile());
+                assertEquals(good + ".json", written.getName());
+                assertEquals(
+                    "服务端写出的文件名在客户端烘焙入口必须同源通过",
+                    written.getName(),
+                    ExportSceneWriter.requireSafeExportJsonFileName(written.getName()));
+            }
         } finally {
             deleteRecursively(tmp.toFile());
+        }
+    }
+
+    /** Envelope 编码器在上限前一字节、刚好到上限、超一字节处与 Web 解码端对称。 */
+    @Test
+    public void sceneEnvelopeBuilderEnforcesSymmetricMaxBodyBytes() {
+        JsonObject doc = ExportSceneWriter.buildDocument(meta(), frames(0), ExportSceneWriter.Shape.WORLD, null, null);
+        // 先无上限编码拿到真实解压后字节长度（验证 exact boundary）
+        JsonObject baseline = com.lightning.mod.client.export.SceneEnvelopeBuilder.toEnvelope(doc, Integer.MAX_VALUE);
+        byte[] gz = java.util.Base64.getDecoder()
+            .decode(
+                baseline.get("payload")
+                    .getAsString());
+        int exactBytes;
+        try (java.util.zip.GZIPInputStream in = new java.util.zip.GZIPInputStream(
+            new java.io.ByteArrayInputStream(gz))) {
+            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = in.read(buf)) >= 0) {
+                bos.write(buf, 0, n);
+            }
+            exactBytes = bos.size();
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+
+        // 上限 +1 与刚好等于上限：均成功
+        assertNotNull(com.lightning.mod.client.export.SceneEnvelopeBuilder.toEnvelope(doc, exactBytes + 1));
+        assertNotNull(com.lightning.mod.client.export.SceneEnvelopeBuilder.toEnvelope(doc, exactBytes));
+
+        // 超过上限 1 字节：显式拒绝
+        try {
+            com.lightning.mod.client.export.SceneEnvelopeBuilder.toEnvelope(doc, exactBytes - 1);
+            fail("正文超过上限 1 字节时应拒绝编码");
+        } catch (IllegalArgumentException expected) {
+            assertTrue(
+                expected.getMessage()
+                    .contains("超过可读上限"));
         }
     }
 

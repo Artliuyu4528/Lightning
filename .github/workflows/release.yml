@@ -77,8 +77,9 @@ jobs:
           corepack enable
           pnpm install --frozen-lockfile
           pnpm run typecheck
-          pnpm run test:arch
           pnpm run build:all
+          pnpm run build:wiki-workbench
+          pnpm run test:arch
           pnpm test
 
       - uses: actions/setup-java@v5

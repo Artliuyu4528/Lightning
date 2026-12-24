@@ -136,6 +136,8 @@ export function planUpload(base: string, doc: unknown): UploadPlan {
   )
 }
 
+const MAX_CLEANUP_PART_COUNT = 32
+
 export function cleanupTitlesForOverwrite(
   existingIndexDoc: unknown | null,
   newPlan: UploadPlan,
@@ -146,8 +148,11 @@ export function cleanupTitlesForOverwrite(
   let oldCount = 0
   if (existingIndexDoc && isMultipartIndex(existingIndexDoc)) {
     oldCount = (existingIndexDoc as Record<string, unknown>).partCount as number
-  } else if (knownOldPartCount > 0) {
+  } else if (Number.isInteger(knownOldPartCount) && knownOldPartCount > 0) {
     oldCount = knownOldPartCount
+  }
+  if (oldCount > MAX_CLEANUP_PART_COUNT) {
+    oldCount = MAX_CLEANUP_PART_COUNT
   }
   if (newPlan.mode === 'single') {
     for (let i = 1; i <= oldCount; i++) deleteTitles.push(partTitle(b, i))
