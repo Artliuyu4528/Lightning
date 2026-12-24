@@ -17,7 +17,7 @@ import cpw.mods.fml.common.event.FMLServerStartingEvent;
 public class LightningMod {
 
     public static final String MODID = "lightning";
-    public static final String VERSION = "0.2";
+    public static final String VERSION = Tags.VERSION;
 
     /** 1.7.10 集成服下 FML init 的 Side 可能仅有 CLIENT，tick 监听器在 {@link FMLServerStartingEvent} 注册。 */
     private static boolean sdeServerRecordTickHandlerRegistered;
