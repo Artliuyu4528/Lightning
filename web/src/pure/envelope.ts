@@ -4,6 +4,7 @@
 
 import pako from 'pako'
 
+import { envelopeBodyLimit, MAX_ENVELOPE_PAYLOAD_BYTES } from '@/domain/envelopeLimits'
 import {
   ENVELOPE_META_KEYS,
   ROOT_META_FORM_KEYS,
@@ -11,7 +12,7 @@ import {
   pickEnvelopeMeta,
   type RootMetaFormKey,
 } from '@/pure/envelopeMetaKeys'
-import { isEnvelopeDocument, MAX_ENVELOPE_DECOMPRESSED_BYTES } from '@/render/data/compactSceneDocument'
+import { isEnvelopeDocument } from '@/render/data/compactSceneDocument'
 import type { EnvelopeDocument } from '@/render/schema/types'
 import { COMPACT_PAYLOAD_ENCODING } from '@/render/schema/types'
 
@@ -59,8 +60,16 @@ export function patchSceneMetadataRoot(
 
 export interface BuildEnvelopeOptions {
   metaKeys?: readonly string[]
-  /** 编码前允许的最大未压缩正文 UTF-8 字节数（缺省与解码端一致：128 MiB）。 */
+  /** 未压缩正文 UTF-8 字节上限，可收紧默认的 128 MiB 硬上限。 */
   maxDecompressedBytes?: number
+}
+
+function checkEnvelopeSize(kind: string, actualBytes: number, maxBytes: number): void {
+  if (actualBytes <= maxBytes) return
+  const err = new Error(
+    `Envelope ${kind}体积（${actualBytes} 字节）超过可读上限（${maxBytes} 字节），已中止写入以避免保存后无法重新打开；请改用导出 Plain JSON 或拆分为多个较小结构。`,
+  )
+  throw Object.assign(err, { code: 'envelope-payload-too-large', maxBytes, actualBytes })
 }
 
 /** 将 Plain 文档打包为 Envelope 信封。纯函数。 */
@@ -72,21 +81,14 @@ export function buildEnvelopePackage(
     throw new Error('buildEnvelopePackage 仅接受 Plain 形文档')
   }
   const keys = options.metaKeys ?? ENVELOPE_META_KEYS
-  const maxBytes = options.maxDecompressedBytes ?? MAX_ENVELOPE_DECOMPRESSED_BYTES
+  const maxBytes = envelopeBodyLimit(options.maxDecompressedBytes)
   const src = document as Record<string, unknown>
   const meta = pickEnvelopeMeta(src, keys)
   const body = omitEnvelopeMetaKeys(src, keys)
   const utf8 = new TextEncoder().encode(JSON.stringify(body))
-  if (utf8.byteLength > maxBytes) {
-    const err = new Error(
-      `Envelope 正文未压缩体积（${utf8.byteLength} 字节）超过可读上限（${maxBytes} 字节），已中止写入以避免保存后无法重新打开；请改用导出 Plain JSON 或拆分为多个较小结构。`,
-    ) as Error & { code: string; maxBytes: number; actualBytes: number }
-    err.code = 'envelope-payload-too-large'
-    err.maxBytes = maxBytes
-    err.actualBytes = utf8.byteLength
-    throw err
-  }
+  checkEnvelopeSize('正文未压缩', utf8.byteLength, maxBytes)
   const gz = pako.gzip(utf8)
+  checkEnvelopeSize('gzip 载荷', gz.byteLength, MAX_ENVELOPE_PAYLOAD_BYTES)
   const b64 = uint8ToBase64(gz)
   return {
     documentFormat: 'Envelope',

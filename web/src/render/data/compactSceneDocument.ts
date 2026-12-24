@@ -2,6 +2,13 @@
  * Envelope 场景 JSON：`meta` 为唯一元数据真源；`payload` 解压后的 JSON 根不含与 `compactMetaKeys` 中一致的元数据键。
  */
 
+import {
+  envelopeBodyLimit,
+  envelopePayloadLimit,
+  MAX_ENVELOPE_BASE64_LENGTH,
+  MAX_ENVELOPE_DECOMPRESSED_BYTES,
+  MAX_ENVELOPE_PAYLOAD_BYTES,
+} from '@/domain/envelopeLimits'
 import { omitEnvelopeMetaKeys } from '@/render/data/compactMetaKeys'
 import type { EnvelopeDocument, DocumentFormat } from '@/render/schema/types'
 import { COMPACT_PAYLOAD_ENCODING } from '@/render/schema/types'
@@ -15,8 +22,7 @@ import { COMPACT_PAYLOAD_ENCODING } from '@/render/schema/types'
  */
 export const PLAIN_BASE64_PAYLOAD_ENCODING = 'base64(json)' as const
 
-/** Envelope 解压后允许的最大 UTF-8 字节数（128 MiB），防止 gzip 炸弹耗尽内存。 */
-export const MAX_ENVELOPE_DECOMPRESSED_BYTES = 128 * 1024 * 1024
+export { MAX_ENVELOPE_DECOMPRESSED_BYTES }
 
 /** 已支持的载荷编码（Envelope 编码的两个取值）。 */
 export const SUPPORTED_PAYLOAD_ENCODINGS = [COMPACT_PAYLOAD_ENCODING, PLAIN_BASE64_PAYLOAD_ENCODING] as const
@@ -146,10 +152,14 @@ export async function decodeEnvelopePayload(
   if (typeof document.payload !== 'string' || document.payload.length === 0) {
     throw new Error('Envelope 文档缺少非空 payload 字符串')
   }
-  const maxBytes = options?.maxDecompressedBytes ?? MAX_ENVELOPE_DECOMPRESSED_BYTES
+  const maxBytes = envelopeBodyLimit(options?.maxDecompressedBytes)
+  if (document.payload.length > MAX_ENVELOPE_BASE64_LENGTH) {
+    throw new Error(`Envelope payload 体积超过上限（${MAX_ENVELOPE_PAYLOAD_BYTES} 字节）`)
+  }
   const bytes = base64ToUint8Array(document.payload)
-  if (bytes.byteLength > maxBytes) {
-    throw new Error(`Envelope payload 体积超过上限（${maxBytes} 字节）`)
+  const payloadLimit = envelopePayloadLimit(bytes, maxBytes)
+  if (bytes.byteLength > payloadLimit) {
+    throw new Error(`Envelope payload 体积超过上限（${payloadLimit} 字节）`)
   }
 
   const direct = tryParseUtf8Json(bytes)

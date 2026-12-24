@@ -42,6 +42,13 @@
 
 import pako from 'pako'
 
+import {
+  envelopeBodyLimit,
+  envelopePayloadLimit,
+  MAX_ENVELOPE_BASE64_LENGTH,
+  MAX_ENVELOPE_DECOMPRESSED_BYTES,
+  MAX_ENVELOPE_PAYLOAD_BYTES,
+} from '@/domain/envelopeLimits'
 import { invalidValue, type Result, ok, err } from '@/domain/errors'
 import { canonicalize, digestOf } from '@/domain/identity'
 import { classifyShape, type ShapeVerdict } from './legacyShape'
@@ -63,12 +70,7 @@ export const SUPPORTED_PAYLOAD_ENCODINGS: readonly string[] = Object.freeze([
   PLAIN_BASE64_PAYLOAD_ENCODING,
 ])
 
-/**
- * Envelope 解压后允许的最大 UTF-8 字节数（128 MiB）。
- *
- * 防止高压缩比 gzip 炸弹在浏览器或 Node 端耗尽内存（流式解压期间一旦越界即中止）。
- */
-export const MAX_ENVELOPE_DECOMPRESSED_BYTES = 128 * 1024 * 1024
+export { MAX_ENVELOPE_DECOMPRESSED_BYTES }
 
 /**
  * 本实现钉死的 gzip MTIME（0 = "未设置"，gzip 规范允许）。
@@ -267,11 +269,15 @@ export function decodeEnvelopePayload(
   if (typeof payload !== 'string' || payload.length === 0) {
     return err(invalidValue({ reason: 'envelopeMissingPayload' }))
   }
-  const maxBytes = options.maxDecompressedBytes ?? MAX_ENVELOPE_DECOMPRESSED_BYTES
+  const maxBytes = envelopeBodyLimit(options.maxDecompressedBytes)
+  if (payload.length > MAX_ENVELOPE_BASE64_LENGTH) {
+    return err(invalidValue({ reason: 'envelopePayloadTooLarge', maxBytes: MAX_ENVELOPE_PAYLOAD_BYTES }))
+  }
   const bytes = base64ToBytes(payload)
   if (!bytes.ok) return bytes
-  if (bytes.value.byteLength > maxBytes) {
-    return err(invalidValue({ reason: 'envelopePayloadTooLarge', maxBytes }))
+  const payloadLimit = envelopePayloadLimit(bytes.value, maxBytes)
+  if (bytes.value.byteLength > payloadLimit) {
+    return err(invalidValue({ reason: 'envelopePayloadTooLarge', maxBytes: payloadLimit }))
   }
 
   const direct = tryParseUtf8Json(bytes.value)
@@ -309,7 +315,7 @@ function tryParseUtf8Json(bytes: Uint8Array): unknown | null {
 export interface EnvelopeCodecOptions {
   /** `meta` 键集（缺省 {@link ENVELOPE_META_KEYS}）。 */
   readonly metaKeys?: readonly string[]
-  /** 解压后允许的最大字节数（缺省 {@link MAX_ENVELOPE_DECOMPRESSED_BYTES}）。 */
+  /** 未压缩正文 UTF-8 字节上限，只能收紧 {@link MAX_ENVELOPE_DECOMPRESSED_BYTES}。 */
   readonly maxDecompressedBytes?: number
 }
 
@@ -401,18 +407,19 @@ export function encodeEnvelope(input: EncodeEnvelopeInput, options: EnvelopeCode
   }
   for (const k of keys) delete body[k]
 
-  const maxBytes = options.maxDecompressedBytes ?? MAX_ENVELOPE_DECOMPRESSED_BYTES
+  const maxBytes = envelopeBodyLimit(options.maxDecompressedBytes)
   const json = JSON.stringify(body)
   const utf8 = new TextEncoder().encode(json)
   if (utf8.byteLength > maxBytes) {
     return err(invalidValue({ reason: 'envelopePayloadTooLarge', maxBytes, actualBytes: utf8.byteLength }))
   }
-  let payload: string
-  if (encoding === COMPACT_PAYLOAD_ENCODING) {
-    payload = bytesToBase64(gzip(utf8))
-  } else {
-    payload = bytesToBase64(utf8)
+  const bytes = encoding === COMPACT_PAYLOAD_ENCODING ? gzip(utf8) : utf8
+  if (bytes.byteLength > MAX_ENVELOPE_PAYLOAD_BYTES) {
+    return err(invalidValue({
+      reason: 'envelopePayloadTooLarge', maxBytes: MAX_ENVELOPE_PAYLOAD_BYTES, actualBytes: bytes.byteLength,
+    }))
   }
+  const payload = bytesToBase64(bytes)
   return ok(
     Object.freeze({
       documentFormat: 'Envelope' as const,
