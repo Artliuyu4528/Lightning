@@ -472,8 +472,10 @@ public class ExportSceneWriterTest {
                 "服务端内存构造扫描包时不得修改磁盘旧成品",
                 java.util.Arrays.equals(oldFinishedBytes, java.nio.file.Files.readAllBytes(target.toPath())));
 
-            // 验证 PacketEnrichExportedScene 编解码往返
+            // 验证 PacketEnrichExportedScene 编解码往返（携带显式 exportId，且超限丢弃正文时仍保留 exportId）
+            SceneExportTracker.Record recOver = SceneExportTracker.begin(scan.fileName);
             com.lightning.mod.network.packet.PacketEnrichExportedScene pktOut = new com.lightning.mod.network.packet.PacketEnrichExportedScene(
+                recOver.id(),
                 scan.fileName,
                 scan.utf8Bytes,
                 false);
@@ -482,11 +484,23 @@ public class ExportSceneWriterTest {
             com.lightning.mod.network.packet.PacketEnrichExportedScene pktIn = new com.lightning.mod.network.packet.PacketEnrichExportedScene();
             pktIn.fromBytes(buf);
             buf.release();
+            assertEquals(recOver.id(), pktIn.exportId);
             assertEquals("demo.json", pktIn.fileName);
             assertTrue(java.util.Arrays.equals(scan.utf8Bytes, pktIn.utf8Json));
 
-            // 2) 烘焙后 Envelope 超限失败：旧成品逐字节保留，追踪器记 FAILED
-            SceneExportTracker.Record recOver = SceneExportTracker.begin(pktIn.fileName);
+            // 模拟超限包解码：正文清空但 exportId 与 fileName 仍可读，以便客户端精确结算对应任务
+            io.netty.buffer.ByteBuf oversizedBuf = io.netty.buffer.Unpooled.buffer();
+            cpw.mods.fml.common.network.ByteBufUtils.writeUTF8String(oversizedBuf, scan.fileName);
+            oversizedBuf.writeLong(recOver.id());
+            oversizedBuf.writeBoolean(false);
+            oversizedBuf.writeInt(com.lightning.mod.network.packet.PacketEnrichExportedScene.MAX_PAYLOAD + 1);
+            com.lightning.mod.network.packet.PacketEnrichExportedScene pktOversized = new com.lightning.mod.network.packet.PacketEnrichExportedScene();
+            pktOversized.fromBytes(oversizedBuf);
+            oversizedBuf.release();
+            assertEquals(recOver.id(), pktOversized.exportId);
+            assertEquals(0, pktOversized.utf8Json.length);
+
+            // 2) 烘焙后 Envelope 超限失败：旧成品逐字节保留，追踪器按 exportId 记 FAILED
             JsonObject bakedBig = new JsonParser()
                 .parse(new String(pktIn.utf8Json, java.nio.charset.StandardCharsets.UTF_8))
                 .getAsJsonObject();
@@ -496,26 +510,26 @@ public class ExportSceneWriterTest {
                 ExportSceneWriter.writeBakedExportFile(tmp.toFile(), pktIn.fileName, bakedBig, false, 16);
                 fail("超限时必须拒绝写入");
             } catch (IllegalArgumentException expected) {
-                SceneExportTracker.markFailed(pktIn.fileName, expected.getMessage());
+                SceneExportTracker.markFailed(pktIn.exportId, expected.getMessage());
             }
             assertEquals(SceneExportTracker.State.FAILED, recOver.state());
             assertTrue(
                 "Envelope 超限失败后已有旧成品必须逐字节原样保留",
                 java.util.Arrays.equals(oldFinishedBytes, java.nio.file.Files.readAllBytes(target.toPath())));
 
-            // 3) 烘焙阶段异常（未到写盘）：旧成品同样逐字节保留，追踪器记 FAILED
+            // 3) 烘焙阶段异常（未到写盘）：旧成品同样逐字节保留，追踪器按 exportId 记 FAILED
             SceneExportTracker.Record recErr = SceneExportTracker.begin(pktIn.fileName);
             try {
                 throw new RuntimeException("simulated baking error");
             } catch (RuntimeException expected) {
-                SceneExportTracker.markFailed(pktIn.fileName, expected.getMessage());
+                SceneExportTracker.markFailed(recErr.id(), expected.getMessage());
             }
             assertEquals(SceneExportTracker.State.FAILED, recErr.state());
             assertTrue(
                 "烘焙异常后已有旧成品必须逐字节原样保留",
                 java.util.Arrays.equals(oldFinishedBytes, java.nio.file.Files.readAllBytes(target.toPath())));
 
-            // 4) 重复同名导出成功：原子替换为新成品，追踪器记 SUCCEEDED
+            // 4) 重复同名导出成功：原子替换为新成品，追踪器按 exportId 记 SUCCEEDED
             SceneExportTracker.Record recOk = SceneExportTracker.begin(pktIn.fileName);
             JsonObject bakedOk = new JsonParser()
                 .parse(new String(pktIn.utf8Json, java.nio.charset.StandardCharsets.UTF_8))
@@ -529,7 +543,7 @@ public class ExportSceneWriterTest {
                 bakedOk,
                 false,
                 com.lightning.mod.client.export.SceneEnvelopeBuilder.MAX_ENVELOPE_BODY_BYTES);
-            SceneExportTracker.markSucceeded(pktIn.fileName, written);
+            SceneExportTracker.markSucceeded(recOk.id(), written);
             assertEquals(SceneExportTracker.State.SUCCEEDED, recOk.state());
             byte[] newBytes = java.nio.file.Files.readAllBytes(target.toPath());
             assertFalse("成功后应替换为新成品", java.util.Arrays.equals(oldFinishedBytes, newBytes));

@@ -217,7 +217,7 @@ public class CommandArtifactRegistrarTest {
             assertFalse("PENDING 期间即使磁盘已有同名旧 Envelope 也不得判为就绪", tracked.ready());
             assertEquals("PENDING 期间 bytes() 必须返回 null，防止超时误登记旧文件", null, tracked.bytes());
 
-            com.lightning.mod.core.session.SceneExportTracker.markFailed("demo.json", "Envelope 超过上限");
+            com.lightning.mod.core.session.SceneExportTracker.markFailed(rec.id(), "Envelope 超过上限");
             assertTrue("客户端失败后 failed() 必须为真", tracked.failed());
             assertFalse("失败后不得判为就绪", tracked.ready());
             assertEquals("失败后不得读取同名旧成品字节", null, tracked.bytes());
@@ -234,10 +234,73 @@ public class CommandArtifactRegistrarTest {
             byte[] newEnv = "{\"documentFormat\":\"Envelope\",\"payloadEncoding\":\"gzip+base64\",\"meta\":{\"id\":\"new\"},\"payload\":\"e30=\"}"
                 .getBytes(StandardCharsets.UTF_8);
             Files.write(src.toPath(), newEnv);
-            com.lightning.mod.core.session.SceneExportTracker.markSucceeded("demo.json", src);
+            com.lightning.mod.core.session.SceneExportTracker.markSucceeded(rec2.id(), src);
             assertFalse(tracked2.failed());
             assertTrue("本次导出成功落盘后应判为就绪", tracked2.ready());
             assertTrue(java.util.Arrays.equals(newEnv, tracked2.bytes()));
+        } finally {
+            com.lightning.mod.core.session.SceneExportTracker.clearForTest();
+        }
+    }
+
+    /**
+     * 同名导出在「前一次回报缺失」与「两次回报乱序」场景下，必须按显式 exportId 精确结算，
+     * 绝不得把后一次导出的成功错配给前一次任务。
+     */
+    @Test
+    public void sameNameExportsCorrelateStrictlyByExportIdUnderMissingOrOutOfOrderCallbacks() throws Exception {
+        com.lightning.mod.core.session.SceneExportTracker.clearForTest();
+        try {
+            File dir = tempDir();
+            File src = new File(dir, "demo.json");
+            byte[] envBytes = "{\"documentFormat\":\"Envelope\",\"payloadEncoding\":\"gzip+base64\",\"meta\":{\"id\":\"v2\"},\"payload\":\"e30=\"}"
+                .getBytes(StandardCharsets.UTF_8);
+            Files.write(src.toPath(), envBytes);
+
+            // 场景 1：前一次任务（rec1）回报丢失，后一次任务（rec2）成功
+            com.lightning.mod.core.session.SceneExportTracker.Record rec1 = com.lightning.mod.core.session.SceneExportTracker
+                .begin("demo.json");
+            com.lightning.mod.core.session.SceneExportTracker.Record rec2 = com.lightning.mod.core.session.SceneExportTracker
+                .begin("demo.json");
+            assertEquals(rec1, com.lightning.mod.core.session.SceneExportTracker.findById(rec1.id()));
+            assertEquals(rec2, com.lightning.mod.core.session.SceneExportTracker.findById(rec2.id()));
+
+            CommandArtifactRegistrar.SceneFile task1 = new CommandArtifactRegistrar.SceneFile(
+                src,
+                "run-missing-1",
+                "cmd-exec/demo.json",
+                100,
+                rec1);
+            CommandArtifactRegistrar.SceneFile task2 = new CommandArtifactRegistrar.SceneFile(
+                src,
+                "run-missing-2",
+                "cmd-exec/demo.json",
+                100,
+                rec2);
+
+            // 仅 rec2 完成（rec1 从未回报）：rec1 必须保持 PENDING，不得误登记 rec2 的成品
+            com.lightning.mod.core.session.SceneExportTracker.markSucceeded(rec2.id(), src);
+            assertEquals(com.lightning.mod.core.session.SceneExportTracker.State.PENDING, rec1.state());
+            assertFalse("前一次任务回报缺失时不得被后一次成功误标为就绪", task1.ready());
+            assertEquals(null, task1.bytes());
+
+            assertEquals(com.lightning.mod.core.session.SceneExportTracker.State.SUCCEEDED, rec2.state());
+            assertTrue("后一次任务应按自身 exportId 精确就绪", task2.ready());
+            assertTrue(java.util.Arrays.equals(envBytes, task2.bytes()));
+
+            // 场景 2：乱序回报 —— rec1 晚到失败，不影响已成功的 rec2；且已终态的 rec1 不会被重复成功覆盖
+            com.lightning.mod.core.session.SceneExportTracker.markFailed(rec1.id(), "dropped or failed late");
+            assertEquals(com.lightning.mod.core.session.SceneExportTracker.State.FAILED, rec1.state());
+            assertTrue(task1.failed());
+            assertFalse(task1.ready());
+            assertEquals(null, task1.bytes());
+            assertEquals(com.lightning.mod.core.session.SceneExportTracker.State.SUCCEEDED, rec2.state());
+
+            com.lightning.mod.core.session.SceneExportTracker.markSucceeded(rec1.id(), src);
+            assertEquals(
+                "已终态记录不得被迟到回调翻转",
+                com.lightning.mod.core.session.SceneExportTracker.State.FAILED,
+                rec1.state());
         } finally {
             com.lightning.mod.core.session.SceneExportTracker.clearForTest();
         }

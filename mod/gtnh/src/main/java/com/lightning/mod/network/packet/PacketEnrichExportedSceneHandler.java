@@ -11,7 +11,8 @@ public class PacketEnrichExportedSceneHandler implements IMessageHandler<PacketE
     @Override
     public IMessage onMessage(PacketEnrichExportedScene message, MessageContext ctx) {
         if (message.fileName != null && !message.fileName.isEmpty()) {
-            LightningMod.proxy.enqueueMeshCapturePayload(message.fileName, message.utf8Json, message.writeRaw);
+            LightningMod.proxy
+                .enqueueMeshCapturePayload(message.exportId, message.fileName, message.utf8Json, message.writeRaw);
         }
         return null;
     }

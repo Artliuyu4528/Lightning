@@ -201,13 +201,15 @@ public class CommandSde extends CommandBase {
                     }
                     SceneExportTracker.Record exportRec = SceneExportTracker.begin(scan.fileName);
                     try {
-                        SdeNetwork.sendEnrichExportedScene(exporter, scan.fileName, scan.utf8Bytes, writeRaw);
+                        SdeNetwork
+                            .sendEnrichExportedScene(exporter, exportRec.id(), scan.fileName, scan.utf8Bytes, writeRaw);
                     } catch (RuntimeException ex) {
                         SceneExportTracker.markSendFailed(exportRec, ex.getMessage());
                         throw ex;
                     }
                     sender.addChatMessage(
                         new ChatComponentText("SDE: 已提交客户端烘焙导出（完成后写入）: " + scan.targetFile.getAbsolutePath()));
+                    sender.addChatMessage(new ChatComponentText("SDE: 导出任务ID: " + exportRec.id()));
                     break;
                 case "dump":
                     if (!checkPlayer(sender)) return;
@@ -322,7 +324,12 @@ public class CommandSde extends CommandBase {
                     }
                     SceneExportTracker.Record quickRec = SceneExportTracker.begin(quickScan.fileName);
                     try {
-                        SdeNetwork.sendEnrichExportedScene(exp, quickScan.fileName, quickScan.utf8Bytes, false);
+                        SdeNetwork.sendEnrichExportedScene(
+                            exp,
+                            quickRec.id(),
+                            quickScan.fileName,
+                            quickScan.utf8Bytes,
+                            false);
                     } catch (RuntimeException ex) {
                         SceneExportTracker.markSendFailed(quickRec, ex.getMessage());
                         throw ex;

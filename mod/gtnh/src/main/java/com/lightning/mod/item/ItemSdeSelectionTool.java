@@ -111,7 +111,7 @@ public class ItemSdeSelectionTool extends Item {
             }
             SceneExportTracker.Record exportRec = SceneExportTracker.begin(scan.fileName);
             try {
-                SdeNetwork.sendEnrichExportedScene(mp, scan.fileName, scan.utf8Bytes, false);
+                SdeNetwork.sendEnrichExportedScene(mp, exportRec.id(), scan.fileName, scan.utf8Bytes, false);
             } catch (RuntimeException ex) {
                 SceneExportTracker.markSendFailed(exportRec, ex.getMessage());
                 throw ex;

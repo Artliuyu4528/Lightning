@@ -442,8 +442,18 @@ public final class CmdExecAction implements ControlAction {
                 addArtifact(arr, "scene-file", path, src.isFile(), null, null, "未开 run（无可登记目标），只声明路径");
                 return arr;
             }
-            com.lightning.mod.core.session.SceneExportTracker.Record rec = com.lightning.mod.core.session.SceneExportTracker
-                .latest(src.getName());
+            com.lightning.mod.core.session.SceneExportTracker.Record rec = null;
+            String idText = firstMatch(r.replyText(), "导出任务ID: ");
+            if (idText != null) {
+                try {
+                    rec = com.lightning.mod.core.session.SceneExportTracker.findById(Long.parseLong(idText));
+                } catch (NumberFormatException ignored) {
+                    rec = null;
+                }
+            }
+            if (rec == null) {
+                rec = com.lightning.mod.core.session.SceneExportTracker.latest(src.getName());
+            }
             // 延迟登记：等本次客户端烘焙原子落盘为 Envelope（或显式 Plain/Raw）后再复制；
             // 关联导出追踪记录，避免同名旧成品在本次失败或未完成时被误登记为新产物。
             CommandArtifactRegistrar.enqueue(

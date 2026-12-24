@@ -24,10 +24,14 @@ public final class MeshCaptureClient {
     private MeshCaptureClient() {}
 
     public static void enqueuePayload(String fileName, byte[] utf8Json, boolean writeRaw) {
+        enqueuePayload(0L, fileName, utf8Json, writeRaw);
+    }
+
+    public static void enqueuePayload(long exportId, String fileName, byte[] utf8Json, boolean writeRaw) {
         if (fileName != null && !fileName.isEmpty() && utf8Json != null && utf8Json.length > 0) {
-            PENDING.offer(new Payload(fileName, utf8Json, writeRaw));
+            PENDING.offer(new Payload(exportId, fileName, utf8Json, writeRaw));
         } else if (fileName != null && !fileName.isEmpty()) {
-            SceneExportTracker.markFailed(fileName, "导出数据包为空或超出传输限制");
+            SceneExportTracker.markFailed(exportId, "导出数据包为空或超出传输限制");
             notifyPlayerChat("SDE 导出失败（原文件已保留）: " + fileName + " — 导出数据包为空或超出传输限制");
         }
     }
@@ -40,10 +44,10 @@ public final class MeshCaptureClient {
         }
         try {
             File written = MeshCaptureService.enrichAndWriteClientExport(p.fileName, p.utf8Json, p.writeRaw);
-            SceneExportTracker.markSucceeded(p.fileName, written);
+            SceneExportTracker.markSucceeded(p.exportId, written);
             notifyPlayerChat("SDE: 已导出场景文件: " + written.getAbsolutePath());
         } catch (Exception e) {
-            SceneExportTracker.markFailed(p.fileName, e.getMessage());
+            SceneExportTracker.markFailed(p.exportId, e.getMessage());
             FMLLog.severe("[SDE] mesh capture enrich failed: " + p.fileName + " — " + e.getMessage());
             notifyPlayerChat("SDE 导出失败（原文件已保留）: " + p.fileName + " — " + e.getMessage());
             e.printStackTrace();
@@ -63,11 +67,13 @@ public final class MeshCaptureClient {
 
     private static final class Payload {
 
+        final long exportId;
         final String fileName;
         final byte[] utf8Json;
         final boolean writeRaw;
 
-        Payload(String fileName, byte[] utf8Json, boolean writeRaw) {
+        Payload(long exportId, String fileName, byte[] utf8Json, boolean writeRaw) {
+            this.exportId = exportId;
             this.fileName = fileName;
             this.utf8Json = utf8Json;
             this.writeRaw = writeRaw;
