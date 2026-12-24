@@ -71,8 +71,6 @@ public final class MeshCaptureRenderPreparation {
         private Method busHelperSetPassMethod;
         private Field busRendererInstanceField;
         private Method busRendererGetRendererMethod;
-        private Field renderBlocksRenderAllFacesField;
-        private Field renderBlocksBlockAccessField;
 
         @Override
         public void prepare(RenderBlocks primary) {
@@ -94,21 +92,16 @@ public final class MeshCaptureRenderPreparation {
                     // 类未加载或 API 变更
                 }
             }
-            if (busRendererInstanceField != null && busRendererGetRendererMethod != null
-                && renderBlocksRenderAllFacesField != null) {
+            if (busRendererInstanceField != null && busRendererGetRendererMethod != null) {
                 try {
                     Object delegateRendererOwner = busRendererInstanceField.get(null);
                     if (delegateRendererOwner != null) {
                         Object delegateRb = busRendererGetRendererMethod.invoke(delegateRendererOwner);
-                        if (delegateRb != null) {
-                            renderBlocksRenderAllFacesField.setBoolean(delegateRb, true);
-                            if (primary != null && primary.blockAccess != null
-                                && renderBlocksBlockAccessField != null) {
-                                try {
-                                    renderBlocksBlockAccessField.set(delegateRb, primary.blockAccess);
-                                } catch (Throwable ignored) {
-                                    // 保持与主 RB 一致失败则仅依赖 ISBRH 内既有赋值
-                                }
+                        if (delegateRb instanceof RenderBlocks) {
+                            RenderBlocks rb = (RenderBlocks) delegateRb;
+                            rb.renderAllFaces = true;
+                            if (primary != null && primary.blockAccess != null) {
+                                rb.blockAccess = primary.blockAccess;
                             }
                         }
                     }
@@ -119,13 +112,6 @@ public final class MeshCaptureRenderPreparation {
         }
 
         private void resolve() {
-            Field blockAccessField = null;
-            try {
-                blockAccessField = RenderBlocks.class.getField("blockAccess");
-            } catch (Throwable ignored) {
-                // ignore
-            }
-            renderBlocksBlockAccessField = blockAccessField;
             try {
                 Class<?> busHelper = Class.forName("appeng.client.render.BusRenderHelper");
                 busHelperInstancesField = busHelper.getField("instances");
@@ -138,12 +124,9 @@ public final class MeshCaptureRenderPreparation {
                 Class<?> busRenderer = Class.forName("appeng.client.render.BusRenderer");
                 busRendererInstanceField = busRenderer.getField("INSTANCE");
                 busRendererGetRendererMethod = busRenderer.getMethod("getRenderer");
-                Class<?> rbClass = Class.forName("net.minecraft.client.renderer.RenderBlocks");
-                renderBlocksRenderAllFacesField = rbClass.getField("renderAllFaces");
             } catch (Throwable t) {
                 busRendererInstanceField = null;
                 busRendererGetRendererMethod = null;
-                renderBlocksRenderAllFacesField = null;
             }
         }
     }
